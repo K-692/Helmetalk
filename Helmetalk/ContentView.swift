@@ -104,7 +104,7 @@ struct ContentView: View {
                     .accessibilityHidden(true)
             }
 
-            Text(model.title ?? (model.songs.isEmpty ? "Add a YouTube song to start" : "Nothing playing"))
+            Text(model.title ?? (model.songs.isEmpty ? "Tap Search & queue to find a song" : "Nothing playing"))
                 .font(.title3.bold())
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
@@ -142,8 +142,13 @@ struct ContentView: View {
             .foregroundStyle(Theme.text)
             .disabled(model.songs.isEmpty && model.state.track == nil)
 
+            if let next = model.queue.first {
+                Text("Up next: \(next.title)")
+                    .font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+            }
+
             Button { showSongs = true } label: {
-                Label("Songs", systemImage: "music.note.list")
+                Label("Search & queue", systemImage: "magnifyingglass")
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 18).padding(.vertical, 8)
                     .background(Theme.violet.opacity(0.18), in: Capsule())
@@ -207,73 +212,46 @@ struct ContentView: View {
     }
 }
 
-/// Add YouTube / YouTube Music links or audio files, pick a song, swipe to remove.
+/// Search YouTube, play now / play next / add to queue, edit the shared queue.
 private struct SongsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @State private var link = ""
-    @State private var adding = false
+    @State private var query = ""
+    @State private var results: [SearchResult] = []
+    @State private var searching = false
+    @State private var searchError: String?
+    @State private var toast: String?
     @State private var importing = false
+
+    private var showingResults: Bool { !query.isEmpty && (searching || searchError != nil || !results.isEmpty) }
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    HStack {
-                        TextField("Paste a YouTube Music link", text: $link)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.done)
-                            .onSubmit(add)
-                        PasteButton(payloadType: String.self) { items in
-                            Task { @MainActor in link = items.first ?? ""; add() }
-                        }
-                        .labelStyle(.iconOnly)
-                        .buttonBorderShape(.capsule)
-                    }
-                    Button(adding ? "Adding…" : "Add song", action: add)
-                        .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty || adding)
-                } header: {
-                    Text("Add from YouTube Music")
-                } footer: {
-                    Text("In YouTube Music, tap Share › Copy link, then paste it here. Songs stream over the internet on both phones.")
-                }
-
-                Section {
-                    ForEach(model.songs) { song in
-                        Button {
-                            model.play(song.id)
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: song.videoID != nil ? "play.rectangle.fill" : "music.note")
-                                    .foregroundStyle(Theme.violet)
-                                Text(song.title).lineLimit(2).foregroundStyle(Theme.text)
-                                Spacer()
-                                if model.state.track == song.id {
-                                    Image(systemName: "speaker.wave.2.fill").foregroundStyle(Theme.violetLight)
-                                }
-                            }
-                        }
-                    }
-                    .onDelete { offsets in offsets.map { model.songs[$0] }.forEach(model.remove) }
-                } header: {
-                    Text("Songs")
-                } footer: {
-                    if model.songs.isEmpty { Text("No songs yet.") }
-                }
-
-                Section {
-                    Button { importing = true } label: {
-                        Label("Add audio files from this iPhone (offline)", systemImage: "folder")
-                    }
-                }
+                if showingResults { resultsSection } else { queueSection; songsSection; offlineSection }
             }
             .scrollContentBackground(.hidden)
             .background(Theme.background)
-            .navigationTitle("Songs")
+            .navigationTitle("Music")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "Search songs, artists")
+            .onSubmit(of: .search) { Task { await runSearch() } }
+            .onChange(of: query) { _, q in if q.isEmpty { results = []; searchError = nil } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { if !showingResults && !model.queue.isEmpty { EditButton() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .overlay(alignment: .bottom) {
+                if let toast {
+                    Text(toast).font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Theme.violet, in: Capsule())
+                        .foregroundStyle(.white)
+                        .padding(.bottom, 24)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { model.importFiles(urls) }
             }
@@ -282,14 +260,141 @@ private struct SongsSheet: View {
         .preferredColorScheme(.dark)
     }
 
-    private func add() {
-        let text = link
-        guard !text.trimmingCharacters(in: .whitespaces).isEmpty, !adding else { return }
-        adding = true
-        Task {
-            if await model.addYouTube(text) { link = "" }
-            adding = false
+    // MARK: Sections
+
+    private var resultsSection: some View {
+        Section {
+            if searching {
+                HStack { ProgressView(); Text("Searching…").foregroundStyle(Theme.secondary) }
+            } else if let searchError {
+                Text(searchError).foregroundStyle(Theme.violetLight)
+            }
+            ForEach(results) { r in
+                SongRow(title: r.title, subtitle: r.channel, thumbnail: r.thumbnail,
+                        playing: model.state.track == r.song.id) {
+                    model.playNow(r.song); dismiss()
+                } actions: { songMenu(r.song) }
+            }
+        } header: { Text("Results") }
+    }
+
+    private var queueSection: some View {
+        Section {
+            if let title = model.title {
+                SongRow(title: title, subtitle: "Now playing", thumbnail: nil, playing: true) {} actions: { EmptyView() }
+            }
+            ForEach(model.queue) { song in
+                SongRow(title: song.title, subtitle: song.artist, thumbnail: nil, playing: false) {
+                    model.playNow(song); dismiss()
+                } actions: { EmptyView() }
+            }
+            .onDelete(perform: model.removeFromQueue)
+            .onMove(perform: model.moveInQueue)
+        } header: {
+            Text("Up next")
+        } footer: {
+            if model.queue.isEmpty { Text("Search above, then tap ⋯ › Add to queue. Both riders share this queue.") }
         }
+    }
+
+    private var songsSection: some View {
+        Section {
+            ForEach(model.songs) { song in
+                SongRow(title: song.title, subtitle: song.artist ?? (song.videoID == nil ? "On this iPhone" : nil),
+                        thumbnail: nil, playing: model.state.track == song.id) {
+                    model.playNow(song); dismiss()
+                } actions: { songMenu(song) }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) { model.remove(song) } label: { Label("Remove", systemImage: "trash") }
+                }
+            }
+        } header: {
+            Text("Your songs")
+        } footer: {
+            if model.songs.isEmpty { Text("Songs you play or queue appear here.") }
+        }
+    }
+
+    private var offlineSection: some View {
+        Section {
+            Button { importing = true } label: {
+                Label("Add audio files from this iPhone", systemImage: "folder")
+            }
+        } footer: {
+            Text("Audio files keep playing when Helmetalk is in the background, for example while you navigate. YouTube songs only play while Helmetalk is on screen.")
+        }
+    }
+
+    @ViewBuilder private func songMenu(_ song: Song) -> some View {
+        Menu {
+            Button { model.playNow(song); dismiss() } label: { Label("Play now", systemImage: "play.fill") }
+            Button { model.playNext(song); show("Playing next") } label: { Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") }
+            Button { model.addToQueue(song); show("Added to queue") } label: { Label("Add to queue", systemImage: "text.badge.plus") }
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.title3).foregroundStyle(Theme.violet)
+                .frame(width: 36, height: 36)
+        }
+        .buttonStyle(.borderless)
+    }
+
+    // MARK: Actions
+
+    private func runSearch() async {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        searching = true; searchError = nil; results = []
+        defer { searching = false }
+        // A pasted link still works.
+        if q.contains("/"), let id = YouTubeLink.videoID(from: q) {
+            let title = await YouTubeLink.title(for: id) ?? "YouTube song"
+            results = [SearchResult(id: id, title: title, channel: "", thumbnail: nil)]
+            return
+        }
+        do {
+            results = try await YouTubeSearch.search(q)
+            if results.isEmpty { searchError = "No songs found." }
+        } catch {
+            searchError = error.localizedDescription
+        }
+    }
+
+    private func show(_ text: String) {
+        withAnimation { toast = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { withAnimation { toast = nil } }
+    }
+}
+
+private struct SongRow<Actions: View>: View {
+    let title: String
+    let subtitle: String?
+    let thumbnail: URL?
+    let playing: Bool
+    let onTap: () -> Void
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let thumbnail {
+                    AsyncImage(url: thumbnail) { $0.resizable().scaledToFill() } placeholder: { Theme.card }
+                } else {
+                    Image(systemName: playing ? "speaker.wave.2.fill" : "music.note")
+                        .foregroundStyle(Theme.violet)
+                }
+            }
+            .frame(width: thumbnail == nil ? 28 : 64, height: thumbnail == nil ? 28 : 36)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).lineLimit(2).foregroundStyle(playing ? Theme.violetLight : Theme.text)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            actions()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
     }
 }
 

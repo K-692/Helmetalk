@@ -16,6 +16,7 @@ struct PlaybackState: Codable, Equatable {
     var playing = false
     var seq = 0
     var origin = ""
+    var queue: [Song] = []
 
     func position(at t: Double) -> Double { playing ? position + max(0, t - anchor) : position }
 

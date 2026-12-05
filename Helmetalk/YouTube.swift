@@ -6,6 +6,7 @@ import WebKit
 struct Song: Codable, Hashable, Identifiable {
     var id: String
     var title: String
+    var artist: String?
 
     var videoID: String? { Song.videoID(id) }
     static func videoID(_ id: String) -> String? { id.hasPrefix("yt:") ? String(id.dropFirst(3)) : nil }
@@ -44,6 +45,77 @@ enum YouTubeLink {
               (response as? HTTPURLResponse)?.statusCode == 200,
               let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return info["title"] as? String
+    }
+}
+
+struct SearchResult: Identifiable, Hashable {
+    let id: String          // video id
+    let title: String
+    let channel: String
+    let thumbnail: URL?
+    var song: Song { Song(id: "yt:" + id, title: title, artist: channel) }
+}
+
+/// Song search through the official YouTube Data API v3 (needs an API key, set at build time).
+enum YouTubeSearch {
+    enum Failure: LocalizedError {
+        case noKey, quota, network, api(String)
+        var errorDescription: String? {
+            switch self {
+            case .noKey: return "Search needs a YouTube API key. Run the installer with --youtube-key."
+            case .quota: return "Today's YouTube search limit is used up. It resets at midnight Pacific time."
+            case .network: return "No internet connection."
+            case .api(let m): return m
+            }
+        }
+    }
+
+    static var apiKey: String? {
+        guard let k = Bundle.main.object(forInfoDictionaryKey: "YouTubeAPIKey") as? String,
+              !k.isEmpty, !k.hasPrefix("$(") else { return nil }
+        return k
+    }
+
+    static func search(_ query: String) async throws -> [SearchResult] {
+        guard let key = apiKey else { throw Failure.noKey }
+        var c = URLComponents(string: "https://www.googleapis.com/youtube/v3/search")!
+        c.queryItems = [
+            .init(name: "part", value: "snippet"),
+            .init(name: "type", value: "video"),
+            .init(name: "videoEmbeddable", value: "true"),   // only songs that can play in the app
+            .init(name: "videoCategoryId", value: "10"),     // Music
+            .init(name: "maxResults", value: "25"),
+            .init(name: "q", value: query),
+            .init(name: "key", value: key),
+        ]
+        var request = URLRequest(url: c.url!)
+        request.setValue(Bundle.main.bundleIdentifier, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
+        guard let (data, response) = try? await URLSession.shared.data(for: request) else { throw Failure.network }
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let err = json["error"] as? [String: Any]
+            let reasons = (err?["errors"] as? [[String: Any]])?.compactMap { $0["reason"] as? String } ?? []
+            if reasons.contains(where: { $0.contains("quota") || $0.contains("RateLimit") }) { throw Failure.quota }
+            throw Failure.api("YouTube search failed: \(err?["message"] as? String ?? "HTTP \(status)")")
+        }
+        let items = json["items"] as? [[String: Any]] ?? []
+        return items.compactMap { item in
+            guard let id = (item["id"] as? [String: Any])?["videoId"] as? String, YouTubeLink.isID(id),
+                  let snippet = item["snippet"] as? [String: Any] else { return nil }
+            let thumbs = snippet["thumbnails"] as? [String: Any]
+            let thumb = ((thumbs?["medium"] ?? thumbs?["default"]) as? [String: Any])?["url"] as? String
+            return SearchResult(id: id,
+                                title: unescape(snippet["title"] as? String ?? "Untitled"),
+                                channel: unescape(snippet["channelTitle"] as? String ?? ""),
+                                thumbnail: thumb.flatMap(URL.init(string:)))
+        }
+    }
+
+    /// The API returns HTML-escaped titles.
+    private static func unescape(_ s: String) -> String {
+        [("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&#x27;", "'"), ("&lt;", "<"), ("&gt;", ">")]
+            .reduce(s) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
     }
 }
 

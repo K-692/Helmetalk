@@ -17,12 +17,12 @@ With a free Apple ID the app stops opening 7 days after signing. Run the script 
 
 Free-account limits: up to 3 devices and 3 apps at a time.
 
-## Songs
-Tap **Songs**, paste a YouTube Music (or YouTube) link and tap **Add song**. In YouTube Music, use Share › Copy link. Either rider can pick, play, pause or skip, and both phones stream the same song in sync, to within about 0.25 s. A song added on one phone also appears in the other phone's list.
-- It uses YouTube's official embedded player. The video stays visible while it plays, and playback stops if the app goes to the background (YouTube's rules).
-- Some official music videos can't be played in other apps. When that happens the app skips ahead; try another upload of the song (for example a "Topic" or lyric video).
-- iOS doesn't let apps set YouTube's volume, so use the phone's volume buttons. The rider-volume slider still sets the voice level.
-- For offline rides you can still add audio files (Songs › Add audio files). If the other phone doesn't have a file, it's sent over automatically.
+## Music
+Tap **Search & queue**, search for a song or artist, and tap a result to play it. Use **⋯** for **Play next** or **Add to queue**. The **Up next** queue is shared: either rider can add, reorder (Edit), remove or skip, and both phones play the same song in sync.
+- Search uses the YouTube Data API. Create a free key in Google Cloud (enable "YouTube Data API v3", then Credentials › API key, restricted to iOS apps and this app's bundle id). Give it to the installer with `./Install\ Helmetalk.command --youtube-key`. The key stays on this Mac, outside git. The free quota allows about 100 searches a day.
+- YouTube songs only play while Helmetalk is on screen, as required by iOS and YouTube's rules. Voice and the connection keep working in the background, for example while you navigate.
+- Audio files (Search & queue › Add audio files) also keep playing in the background, in sync. If the other phone doesn't have a file, it's sent over automatically.
+- iOS doesn't let apps set YouTube's volume, so use the phone's volume buttons.
 
 ## How it works
 | File | Role |

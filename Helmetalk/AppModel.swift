@@ -1,5 +1,6 @@
 import AVFoundation
 import Observation
+import UIKit
 
 /// Glue between the peer link, the audio engine, the YouTube player and the UI.
 /// Music sync: both phones hold the same PlaybackState (converted to their own clock
@@ -51,6 +52,8 @@ final class AppModel {
     @ObservationIgnored private var justSeeked = false
     @ObservationIgnored private var lastResume: Double = 0
 
+    private var isForeground: Bool { UIApplication.shared.applicationState == .active }
+
     /// Peer clock minus our clock, from the lowest-latency recent ping.
     private var clockOffset: Double? { clockSamples.min { $0.rtt < $1.rtt }?.offset }
     private var isLeader: Bool { peerID.map { link.myID < $0 } ?? true }
@@ -98,7 +101,7 @@ final class AppModel {
         refreshSongs()
         if started {
             audio.restartIfNeeded()
-            if isYouTube { apply(state) }   // iOS pauses web video in the background
+            if isYouTube { apply(state, force: true) }   // iOS pauses web video in the background
         }
     }
 
@@ -169,7 +172,16 @@ final class AppModel {
         commit(track: state.track, position: state.position(at: Clock.now()), playing: !state.playing)
     }
 
-    func next() { step(+1) }
+    var queue: [Song] { state.queue }
+
+    /// Next song: the front of the shared queue, otherwise the next song in the list.
+    func next() {
+        if let first = state.queue.first {
+            commit(track: first.id, title: first.title, position: 0, playing: true, queue: Array(state.queue.dropFirst()))
+        } else {
+            step(+1)
+        }
+    }
 
     func previous() {
         if state.position(at: Clock.now()) > 3 {
@@ -181,6 +193,54 @@ final class AppModel {
 
     func play(_ id: String) { commit(track: id, position: 0, playing: true) }
 
+    func playNow(_ song: Song) {
+        remember(song)
+        commit(track: song.id, title: song.title, position: 0, playing: true,
+               queue: state.queue.filter { $0.id != song.id })
+    }
+
+    func playNext(_ song: Song) {
+        remember(song)
+        guard state.track != nil else { playNow(song); return }
+        updateQueue([song] + state.queue.filter { $0.id != song.id })
+    }
+
+    func addToQueue(_ song: Song) {
+        remember(song)
+        guard state.track != nil else { playNow(song); return }
+        guard !state.queue.contains(where: { $0.id == song.id }) else { return }
+        updateQueue(state.queue + [song])
+    }
+
+    func removeFromQueue(at offsets: IndexSet) {
+        var q = state.queue
+        q.remove(atOffsets: offsets)
+        updateQueue(q)
+    }
+
+    func moveInQueue(from source: IndexSet, to destination: Int) {
+        var q = state.queue
+        q.move(fromOffsets: source, toOffset: destination)
+        updateQueue(q)
+    }
+
+    /// Changes only the queue: playback carries on untouched on both phones.
+    private func updateQueue(_ q: [Song]) {
+        var s = state
+        s.queue = q
+        s.seq += 1
+        s.origin = link.myID
+        apply(s)
+        sendState()
+    }
+
+    /// Searched songs join the song list so they can be found again.
+    private func remember(_ song: Song) {
+        guard song.videoID != nil, !youtubeSongs.contains(where: { $0.id == song.id }) else { return }
+        youtubeSongs.insert(song, at: 0)
+        saveYouTubeSongs()
+    }
+
     private func step(_ delta: Int) {
         guard !songs.isEmpty else { return }
         let n = songs.count
@@ -188,21 +248,26 @@ final class AppModel {
         play(songs[i].id)
     }
 
-    private func commit(track: String?, position: Double, playing: Bool) {
+    private func commit(track: String?, title: String? = nil, position: Double, playing: Bool, queue: [Song]? = nil) {
         // Start a little in the future so the other phone receives it in time.
         let lead = playing ? (connected ? 0.4 : 0.05) : 0
-        let title = track.flatMap { t in songs.first { $0.id == t }?.title }
+        let title = title ?? track.flatMap { t in songs.first { $0.id == t }?.title }
         let s = PlaybackState(track: track, title: title, position: position, anchor: Clock.now() + lead,
-                              playing: playing, seq: state.seq + 1, origin: link.myID)
+                              playing: playing, seq: state.seq + 1, origin: link.myID, queue: queue ?? state.queue)
         apply(s)
         sendState()
     }
 
     // MARK: Applying state
 
-    private func apply(_ s: PlaybackState) {
-        let trackChanged = s.track != state.track
+    /// `force` re-drives playback even if the timeline is unchanged (rebuilds, drift, returning to foreground).
+    private func apply(_ s: PlaybackState, force: Bool = false) {
+        let old = state
+        let trackChanged = s.track != old.track
         state = s
+        let now = Clock.now()
+        if !force, s.track != nil, !trackChanged, s.playing == old.playing,
+           abs(s.position(at: now) - old.position(at: now)) < 0.05 { return }   // only the queue changed
         lastResync = Clock.now()
         justSeeked = false
         if trackChanged { duration = 0; notice = nil }
@@ -214,6 +279,9 @@ final class AppModel {
             applyYouTube(vid, s)
             if !songs.contains(where: { $0.id == track }) {
                 Task { await addYouTubeSong(id: track, title: s.title) }
+            }
+            for song in s.queue where song.videoID != nil && !songs.contains(where: { $0.id == song.id }) {
+                remember(song)
             }
             return
         }
@@ -271,7 +339,7 @@ final class AppModel {
         position = min(s.position(at: Clock.now()), d)
     }
 
-    private func reapplyLocal() { if !isYouTube { apply(state) } }
+    private func reapplyLocal() { if !isYouTube { apply(state, force: true) } }
 
     private func youtubeEvent(_ e: YouTubePlayer.Event) {
         guard isYouTube else { return }
@@ -284,7 +352,7 @@ final class AppModel {
         case .paused:
             // Paused by iOS or the player itself while we should be playing: resume in sync.
             let now = Clock.now()
-            if state.playing, now - lastResume > 2, let vid = state.track.flatMap(Song.videoID) {
+            if state.playing, isForeground, now - lastResume > 2, let vid = state.track.flatMap(Song.videoID) {
                 lastResume = now
                 startYouTube(vid)
             }
@@ -316,7 +384,7 @@ final class AppModel {
     private func receivedTrack(_ name: String, ok: Bool) {
         requested.remove(name)
         refreshSongs()
-        if state.track == name { ok ? apply(state) : (notice = "Couldn't receive song") }
+        if state.track == name { ok ? apply(state, force: true) : (notice = "Couldn't receive song") }
     }
 
     private func sendState() {
@@ -417,6 +485,10 @@ final class AppModel {
         guard state.playing, state.track != nil else { return }
 
         if isYouTube {
+            if !isForeground {
+                if duration > 0, pos > duration + 4, !online || isLeader { next() }
+                return
+            }
             if duration > 0, pos > duration + 4, !online || isLeader { next(); return }  // missed "ended"
             guard now - lastResync > 2.5 else { return }
             lastResync = now
@@ -435,7 +507,7 @@ final class AppModel {
         }
         if now - lastResync > 5, let actual = audio.musicPosition() {
             lastResync = now
-            if abs(actual.position - state.position(at: actual.at)) > 0.05 { apply(state) }
+            if abs(actual.position - state.position(at: actual.at)) > 0.05 { apply(state, force: true) }
         }
     }
 
