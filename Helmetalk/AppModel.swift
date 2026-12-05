@@ -407,6 +407,7 @@ final class AppModel {
         let trackChanged = s.track != old.track
         state = s
         let now = Clock.now()
+        print("[HT] apply seq=\(s.seq) from=\(s.origin.prefix(4)) mine=\(s.origin == link.myID) playing=\(s.playing) pos=\(String(format: "%.1f", s.position(at: now))) track=\(s.track ?? "-") force=\(force) yt=\(ytPlaying)")
         // Nothing a rider did changed playback (only the queue, or a reconnect repeating the same
         // state): leave the player alone. YouTube is only moved for a real jump (> 1 s).
         let tolerance = s.track.flatMap(Song.videoID) != nil ? 1.0 : 0.05
@@ -568,13 +569,15 @@ final class AppModel {
         if state.track == name { ok ? apply(state, force: true) : (notice = "Couldn't receive song") }
     }
 
-    /// Sends the current state to riders (each converted to their clock), or all but one.
+    /// Sends the current state to riders, or all but one. Times are sent on *this* phone's
+    /// clock; each receiver converts them to its own clock with its measured offset to us.
+    /// (Converting on both ends doubled the clock difference between phones, so a play from
+    /// another phone was scheduled seconds or hours away and never started.)
     private func sendState(to ids: [String]? = nil, except: String? = nil) {
         guard state.seq > 0 else { return }
-        for id in ids ?? Array(connectedIDs) where id != except {
-            guard let off = peers[id]?.offset else { continue }   // sent after the first ping
-            link.send(Wire.encode(.state(state.shifted(by: off))), to: [id], reliable: true)
-        }
+        let targets = (ids ?? Array(connectedIDs)).filter { $0 != except }
+        guard !targets.isEmpty else { return }
+        link.send(Wire.encode(.state(state)), to: targets, reliable: true)
     }
 
     // MARK: Peer link
@@ -652,6 +655,7 @@ final class AppModel {
         p.pending = nil
         peers[id] = p
         if let pending { receivedState(pending, from: id) }
+        if first { print("[HT] clock offset to \(id.prefix(4)): \(String(format: "%.3f", offset)) s, rtt \(Int(rtt * 1000)) ms") }
         if first { sendState(to: [id]) }   // handshake: newest state wins on every phone
     }
 
@@ -660,8 +664,13 @@ final class AppModel {
             if peers[id]?.pending.map({ remote.isNewer(than: $0) }) ?? true { peers[id]?.pending = remote }
             return
         }
-        let local = remote.shifted(by: -off)
-        guard local.isNewer(than: state) else { return }
+        var local = remote.shifted(by: -off)        // their clock → ours
+        // A start time can only be a moment ahead (the 0.4 s lead); never wait longer than that.
+        if local.playing, local.anchor > Clock.now() + 1 { local.anchor = Clock.now() + 0.4 }
+        guard local.isNewer(than: state) else {
+            print("[HT] ignored state seq=\(remote.seq) from=\(remote.origin.prefix(4)) (have seq=\(state.seq) from=\(state.origin.prefix(4)))")
+            return
+        }
         apply(local)
         sendState(except: id)   // pass it on, so riders not directly linked to the sender get it too
     }
