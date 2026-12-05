@@ -48,7 +48,7 @@ struct PlaybackState: Codable, Equatable {
 }
 
 enum Control: Codable {
-    case hello(id: String, name: String, emoji: String?)
+    case hello(id: String, name: String, emoji: String?, crew: [String]?)
     case ping(t0: Double)
     case pong(t0: Double, t1: Double)
     case state(PlaybackState)

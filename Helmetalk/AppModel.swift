@@ -2,19 +2,41 @@ import AVFoundation
 import Observation
 import UIKit
 
+/// A rider in your group.
+struct Rider: Identifiable, Equatable, Codable {
+    let id: String
+    var name: String
+    var emoji: String
+}
+
+/// Link quality to a rider, from ping round-trip time and how recently they answered.
+enum Signal { case good, fair, poor }
+
 /// Glue between the peer link, the audio engine, the YouTube player and the UI.
-/// Music sync: both phones hold the same PlaybackState (converted to their own clock
-/// using a ping-estimated offset) and each plays the song itself to match it.
-/// YouTube songs stream on each phone; songs on the phone are sent over if missing.
+/// Music sync: every phone holds the same PlaybackState (converted to its own clock
+/// using a ping-estimated offset per rider) and plays the song itself to match it.
+/// The newest change from anyone wins and is passed on, so the whole group follows it.
+/// YouTube songs stream on each phone; songs on a phone are sent to those missing them.
 @MainActor @Observable
 final class AppModel {
     // MARK: UI state
     var riderName = UserDefaults.standard.string(forKey: "riderName") ?? "Rider"
-    var peerName: String?
-    var connected = false
+    /// Riders you picked in the lobby (and those who picked you). Kept, so they rejoin by themselves.
+    private(set) var crew: [Rider] = {
+        guard let d = UserDefaults.standard.data(forKey: "crew"),
+              let c = try? JSONDecoder().decode([Rider].self, from: d) else { return [] }
+        return c
+    }() {
+        didSet { if let d = try? JSONEncoder().encode(crew) { UserDefaults.standard.set(d, forKey: "crew") } }
+    }
+    /// Everyone nearby who pressed Start (for the lobby).
+    private(set) var nearby: [PeerLink.Nearby] = []
+    private(set) var connectedIDs: Set<String> = []
+    private(set) var signals: [String: Signal] = [:]
+    var showLobby = false
+    var online: Bool { !connectedIDs.isEmpty }
     /// Start/Stop: when false, nothing runs (no mic, no network, no music).
     private(set) var active = false
-    var online = false
     var micDenied = false
     var muted = false { didSet { audio.micMuted = muted } }
     var voiceVolume = UserDefaults.standard.object(forKey: "voiceVolume") as? Double ?? 0.8 {
@@ -32,7 +54,6 @@ final class AppModel {
         }
     }
     var riderEmoji = UserDefaults.standard.string(forKey: "riderEmoji") ?? "🏍️"
-    var peerEmoji: String?
     var position: Double = 0
     var duration: Double = 0
     var notice: String?
@@ -47,10 +68,7 @@ final class AppModel {
     let link = PeerLink()
     let audio = AudioEngine()
     @ObservationIgnored let youtube = YouTubePlayer()
-    @ObservationIgnored private var peerID: String?
-    @ObservationIgnored private var lastSeen: Double = 0
-    @ObservationIgnored private var clockSamples: [(rtt: Double, offset: Double)] = []
-    @ObservationIgnored private var pendingRemote: PlaybackState?
+    @ObservationIgnored private var peers: [String: PeerClock] = [:]
     @ObservationIgnored private var requested: Set<String> = []
     @ObservationIgnored private var lastResync: Double = 0
     @ObservationIgnored private var ticks = 0
@@ -66,9 +84,9 @@ final class AppModel {
 
     private var isForeground: Bool { UIApplication.shared.applicationState == .active }
 
-    /// Peer clock minus our clock, from the lowest-latency recent ping.
-    private var clockOffset: Double? { clockSamples.min { $0.rtt < $1.rtt }?.offset }
-    private var isLeader: Bool { peerID.map { link.myID < $0 } ?? true }
+    /// The connected phone with the smallest id moves the group to the next song.
+    private var isLeader: Bool { !connectedIDs.contains { $0 < link.myID } }
+    func name(of id: String) -> String { crew.first { $0.id == id }?.name ?? "a rider" }
 
     // MARK: Start
 
@@ -85,20 +103,26 @@ final class AppModel {
         audio.onRebuilt = { [weak self] in MainActor.assumeIsolated { self?.reapplyLocal() } }
         youtube.onEvent = { [weak self] e in self?.youtubeEvent(e) }
 
-        link.onConnection = { [weak self] up, name in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.linkChanged(up, name: name) } }
+        link.onConnection = { [weak self] id, up in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.linkChanged(id, up: up) } }
         }
-        link.onData = { [weak self] data in self?.receive(data) }
+        link.onData = { [weak self] id, data in self?.receive(data, from: id) }
+        link.onNearby = { [weak self] list in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.nearbyChanged(list) } }
+        }
+        link.onCrew = { [weak self] ids in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.addToCrew(Array(ids)) } }
+        }
         link.onResource = { [weak self] name, url in
             let ok = Library.add(url, name: name)
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.receivedTrack(name, ok: ok) } }
         }
 
-        if UserDefaults.standard.bool(forKey: "rideActive") { startRide() }
+        if UserDefaults.standard.bool(forKey: "rideActive") { startRide(openLobby: crew.isEmpty) }
     }
 
     /// Start: microphone, voice, connection to the other rider and music sync all begin.
-    func startRide() {
+    func startRide(openLobby: Bool = true) {
         guard !active else { return }
         active = true
         UserDefaults.standard.set(true, forKey: "rideActive")
@@ -110,7 +134,8 @@ final class AppModel {
                 }
             }
         }
-        link.start(name: riderName)
+        link.start(name: riderName, emoji: riderEmoji, crew: Set(crew.map(\.id)))
+        showLobby = openLobby
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -128,9 +153,12 @@ final class AppModel {
         youtube.pause()
         link.stop()
         audio.stop()
-        linkChanged(false, name: nil)
-        peerName = nil
-        peerEmoji = nil
+        connectedIDs = []
+        peers = [:]
+        signals = [:]
+        nearby = []
+        requested.removeAll()
+        showLobby = false
         // Fresh local state (keeps the queue); on the next start the other rider's state wins.
         state = PlaybackState(queue: state.queue, recent: state.recent)
         position = 0
@@ -152,19 +180,52 @@ final class AppModel {
         guard !n.isEmpty, n != riderName else { return }
         riderName = n
         UserDefaults.standard.set(n, forKey: "riderName")
-        if active { link.start(name: n) }
+        if active { link.update(name: n, emoji: riderEmoji); sendHello() }
     }
 
     func setEmoji(_ e: String) {
         guard let first = e.trimmingCharacters(in: .whitespacesAndNewlines).first else { return }
         riderEmoji = String(first)
         UserDefaults.standard.set(riderEmoji, forKey: "riderEmoji")
-        sendHello()
+        if active { link.update(name: riderName, emoji: riderEmoji); sendHello() }
     }
 
-    private func sendHello() {
-        guard connected else { return }
-        link.send(Wire.encode(.hello(id: link.myID, name: riderName, emoji: riderEmoji)), reliable: true)
+    private func sendHello(to ids: [String]? = nil) {
+        guard online else { return }
+        let hello = Control.hello(id: link.myID, name: riderName, emoji: riderEmoji, crew: crew.map(\.id))
+        link.send(Wire.encode(hello), to: ids, reliable: true)
+    }
+
+    // MARK: Lobby and group
+
+    /// Lobby "Connect": these riders join your group and stay in it.
+    func connect(_ ids: [String]) {
+        addToCrew(ids)
+        link.connect(ids)
+    }
+
+    /// Takes a rider out of your group (they won't be reconnected).
+    func forget(_ id: String) {
+        crew.removeAll { $0.id == id }
+        link.setCrew(Set(crew.map(\.id)))
+    }
+
+    private func addToCrew(_ ids: [String]) {
+        for id in ids where id != link.myID && !crew.contains(where: { $0.id == id }) {
+            let n = nearby.first { $0.id == id }
+            crew.append(Rider(id: id, name: n?.name ?? "Rider", emoji: n?.emoji ?? "🙂"))
+        }
+        link.setCrew(Set(crew.map(\.id)))
+    }
+
+    private func nearbyChanged(_ list: [PeerLink.Nearby]) {
+        nearby = list
+        for n in list {   // keep names and pictures fresh
+            if let i = crew.firstIndex(where: { $0.id == n.id }), crew[i].name != n.name || crew[i].emoji != n.emoji {
+                crew[i].name = n.name
+                crew[i].emoji = n.emoji
+            }
+        }
     }
 
     // MARK: Song list
@@ -328,7 +389,7 @@ final class AppModel {
 
     private func commit(track: String?, title: String? = nil, position: Double, playing: Bool, queue: [Song]? = nil) {
         // Start a little in the future so the other phone receives it in time.
-        let lead = playing ? (connected ? 0.4 : 0.05) : 0
+        let lead = playing ? (online ? 0.4 : 0.05) : 0
         let title = title ?? track.flatMap { t in songs.first { $0.id == t }?.title }
         let recent = track.map { Self.adding(Song(id: $0, title: title ?? "YouTube song"), to: state.recent) } ?? state.recent
         let s = PlaybackState(track: track, title: title, position: position, anchor: Clock.now() + lead,
@@ -481,10 +542,14 @@ final class AppModel {
         }
     }
 
+    /// A song file that isn't on this phone: ask whoever started it (or everyone).
     private func fetch(_ track: String) {
-        if connected {
-            notice = "Getting song from \(peerName ?? "your rider")…"
-            if requested.insert(track).inserted { link.send(Wire.encode(.needTrack(track)), reliable: true) }
+        if online {
+            let from = connectedIDs.contains(state.origin) ? state.origin : nil
+            notice = "Getting song from \(from.map(name(of:)) ?? "your group")…"
+            if requested.insert(track).inserted {
+                link.send(Wire.encode(.needTrack(track)), to: from.map { [$0] }, reliable: true)
+            }
         } else {
             notice = "This song isn't on this phone"
         }
@@ -496,90 +561,113 @@ final class AppModel {
         if state.track == name { ok ? apply(state, force: true) : (notice = "Couldn't receive song") }
     }
 
-    private func sendState() {
-        guard connected, let off = clockOffset, state.seq > 0 else { return }
-        link.send(Wire.encode(.state(state.shifted(by: off))), reliable: true)
+    /// Sends the current state to riders (each converted to their clock), or all but one.
+    private func sendState(to ids: [String]? = nil, except: String? = nil) {
+        guard state.seq > 0 else { return }
+        for id in ids ?? Array(connectedIDs) where id != except {
+            guard let off = peers[id]?.offset else { continue }   // sent after the first ping
+            link.send(Wire.encode(.state(state.shifted(by: off))), to: [id], reliable: true)
+        }
     }
 
     // MARK: Peer link
 
-    private func linkChanged(_ up: Bool, name: String?) {
-        connected = up
-        clockSamples = []
-        pendingRemote = nil
-        peerID = nil
-        requested.removeAll()
-        audio.resetVoice()
+    private func linkChanged(_ id: String, up: Bool) {
+        guard active else { return }
         if up {
-            peerName = name
-            lastSeen = Clock.now()
-            sendHello()
+            connectedIDs.insert(id)
+            peers[id] = PeerClock(lastSeen: Clock.now())
+            signals[id] = .fair
+            addToCrew([id])
+            sendHello(to: [id])
             for i in 0..<5 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1 * Double(i)) { [weak self] in
-                    MainActor.assumeIsolated { self?.ping() }
+                    MainActor.assumeIsolated { self?.ping(id) }
                 }
             }
+        } else {
+            connectedIDs.remove(id)
+            peers[id] = nil
+            signals[id] = .poor
+            audio.resetVoice(id)
         }
-        online = up
     }
 
-    private func ping() {
-        guard connected else { return }
-        link.send(Wire.encode(.ping(t0: Clock.now())), reliable: false)
+    private func ping(_ id: String) {
+        guard connectedIDs.contains(id) else { return }
+        link.send(Wire.encode(.ping(t0: Clock.now())), to: [id], reliable: false)
     }
 
     /// Runs on the link's queue. Voice and ping replies stay off the main thread.
-    nonisolated private func receive(_ data: Data) {
+    nonisolated private func receive(_ data: Data, from id: String) {
         guard let packet = Wire.decode(data) else { return }
         switch packet {
         case .voice(let seq, let bytes):
-            audio.receiveVoice(seq: seq, payload: bytes)
+            audio.receiveVoice(from: id, seq: seq, payload: bytes)
         case .control(.ping(let t0)):
-            link.send(Wire.encode(.pong(t0: t0, t1: Clock.now())), reliable: false)
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.lastSeen = Clock.now() } }
+            link.send(Wire.encode(.pong(t0: t0, t1: Clock.now())), to: [id], reliable: false)
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.peers[id]?.lastSeen = Clock.now() } }
         case .control(.pong(let t0, let t1)):
             let t2 = Clock.now()
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self.gotPong(rtt: t2 - t0, offset: t1 - (t0 + t2) / 2) }
+                MainActor.assumeIsolated { self.gotPong(id, rtt: t2 - t0, offset: t1 - (t0 + t2) / 2) }
             }
         case .control(let c):
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.handle(c) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.handle(c, from: id) } }
         }
     }
 
-    private func handle(_ c: Control) {
-        lastSeen = Clock.now()
+    private func handle(_ c: Control, from id: String) {
+        peers[id]?.lastSeen = Clock.now()
         switch c {
-        case .hello(let id, let name, let emoji):
-            peerID = id
-            peerName = name
-            peerEmoji = emoji
+        case .hello(_, let name, let emoji, let theirCrew):
+            addToCrew([id] + (theirCrew ?? []))
+            if let i = crew.firstIndex(where: { $0.id == id }) {
+                crew[i].name = name
+                if let emoji { crew[i].emoji = emoji }
+            }
         case .state(let s):
-            receivedState(s)
+            receivedState(s, from: id)
         case .needTrack(let name):
-            if let url = Library.url(for: name) { link.sendFile(url, name: name) }
+            if let url = Library.url(for: name) { link.sendFile(url, name: name, to: id) }
         case .ping, .pong:
             break
         }
     }
 
-    private func gotPong(rtt: Double, offset: Double) {
-        guard connected, rtt >= 0, rtt < 2 else { return }
-        lastSeen = Clock.now()
-        let first = clockSamples.isEmpty
-        clockSamples.append((rtt, offset))
-        if clockSamples.count > 10 { clockSamples.removeFirst() }
-        if let p = pendingRemote { pendingRemote = nil; receivedState(p) }
-        if first { sendState() }   // handshake: newest state wins on both phones
+    private func gotPong(_ id: String, rtt: Double, offset: Double) {
+        guard var p = peers[id], rtt >= 0, rtt < 2 else { return }
+        let first = p.samples.isEmpty
+        p.lastSeen = Clock.now()
+        p.samples.append((rtt, offset))
+        if p.samples.count > 10 { p.samples.removeFirst() }
+        let pending = p.pending
+        p.pending = nil
+        peers[id] = p
+        if let pending { receivedState(pending, from: id) }
+        if first { sendState(to: [id]) }   // handshake: newest state wins on every phone
     }
 
-    private func receivedState(_ remote: PlaybackState) {
-        guard let off = clockOffset else {
-            if pendingRemote.map({ remote.isNewer(than: $0) }) ?? true { pendingRemote = remote }
+    private func receivedState(_ remote: PlaybackState, from id: String) {
+        guard let off = peers[id]?.offset else {
+            if peers[id]?.pending.map({ remote.isNewer(than: $0) }) ?? true { peers[id]?.pending = remote }
             return
         }
         let local = remote.shifted(by: -off)
-        if local.isNewer(than: state) { apply(local) }
+        guard local.isNewer(than: state) else { return }
+        apply(local)
+        sendState(except: id)   // pass it on, so riders not directly linked to the sender get it too
+    }
+
+    private func updateSignals(now: Double) {
+        var s: [String: Signal] = [:]
+        for r in crew {
+            guard connectedIDs.contains(r.id), let p = peers[r.id] else { s[r.id] = .poor; continue }
+            let age = now - p.lastSeen
+            let rtt = p.samples.suffix(3).map(\.rtt).min() ?? 1
+            s[r.id] = age < 3 && rtt < 0.1 ? .good : age < 6 && rtt < 0.4 ? .fair : .poor
+        }
+        if s != signals { signals = s }
     }
 
     // MARK: Heartbeat, progress, song end, drift
@@ -587,9 +675,10 @@ final class AppModel {
     private func tick() {
         let now = Clock.now()
         ticks += 1
-        if connected && ticks % 4 == 0 { ping() }              // every 2 s
-        let isOnline = connected && now - lastSeen < 6
-        if online != isOnline { online = isOnline }
+        if ticks % 2 == 0 {                                     // every second
+            connectedIDs.forEach(ping)
+            updateSignals(now: now)
+        }
 
         let pos = state.position(at: now)
         let shown = (duration > 0 ? min(pos, duration) : pos).rounded()
@@ -629,4 +718,13 @@ final class AppModel {
             driftStrikes = 0
         }
     }
+}
+
+/// Per-rider clock and liveness.
+private struct PeerClock {
+    var lastSeen: Double
+    var samples: [(rtt: Double, offset: Double)] = []
+    var pending: PlaybackState?
+    /// Their clock minus ours, from the lowest-latency recent ping.
+    var offset: Double? { samples.min { $0.rtt < $1.rtt }?.offset }
 }

@@ -33,6 +33,7 @@ struct ContentView: View {
                 header
                 nowPlaying
                     .disabled(!model.active).opacity(model.active ? 1 : 0.45)
+                if model.active { ridersRow }
                 Spacer(minLength: 0)
                 volumes
                     .disabled(!model.active).opacity(model.active ? 1 : 0.45)
@@ -46,6 +47,7 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSongs) { SongsSheet().environment(model) }
         .sheet(isPresented: $editingProfile) { ProfileSheet().environment(model) }
+        .background(EmptyView().sheet(isPresented: $model.showLobby) { LobbySheet().environment(model) })
         .onAppear { model.start() }
         .confirmationDialog("Stop Helmetalk?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Stop", role: .destructive) { model.stopRide() }
@@ -61,25 +63,12 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Image("Logo").resizable().scaledToFit().frame(width: 40, height: 32)
             VStack(alignment: .leading, spacing: 2) {
-                if model.active && model.online {
-                    // Connected: "you 🔁 your rider"
-                    HStack(spacing: 6) {
-                        Text(model.riderEmoji).font(.title2)
-                        Text("🔁").font(.subheadline)
-                        Text(model.peerEmoji ?? "🙂").font(.title2)
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Connected with \(model.peerName ?? "rider")")
-                    Text(model.peerName ?? "Rider").font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
-                } else {
-                    HStack(spacing: 6) {
-                        Circle().fill(Color.gray.opacity(0.5)).frame(width: 9, height: 9)
-                        Text(statusText).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    }
-                }
+                Text("Helmetalk").font(.headline)
                 if model.micDenied {
                     Text("Microphone is off. Allow it in Settings.")
                         .font(.caption).foregroundStyle(Theme.violetLight)
+                } else if !model.active {
+                    Text("Stopped").font(.caption).foregroundStyle(Theme.secondary)
                 }
             }
             Spacer()
@@ -102,10 +91,36 @@ struct ContentView: View {
         }
     }
 
-    private var statusText: String {
-        if !model.active { return "Stopped" }
-        if model.connected { return "Connecting…" }
-        return "Searching…"
+    // MARK: Riders
+
+    /// You, then everyone in your group, scrolling left to right. The dot is the link quality.
+    private var ridersRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: 14) {
+                RiderBubble(emoji: model.riderEmoji, name: "You", signal: nil)
+                ForEach(model.crew) { r in
+                    RiderBubble(emoji: r.emoji, name: r.name,
+                                signal: model.connectedIDs.contains(r.id) ? (model.signals[r.id] ?? .fair) : .poor)
+                        .contextMenu {
+                            Button(role: .destructive) { model.forget(r.id) } label: {
+                                Label("Remove from group", systemImage: "person.badge.minus")
+                            }
+                        }
+                }
+                Button { model.showLobby = true } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "plus").font(.title2.weight(.semibold))
+                            .frame(width: 56, height: 56)
+                            .background(Theme.violet.opacity(0.2), in: Circle())
+                            .overlay(Circle().strokeBorder(Theme.violet.opacity(0.6), style: StrokeStyle(lineWidth: 1.5, dash: [4])))
+                        Text(model.crew.isEmpty ? "Find riders" : "Lobby").font(.caption2).foregroundStyle(Theme.secondary)
+                    }
+                }
+                .accessibilityLabel("Open lobby")
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+        }
     }
 
     private var nowPlaying: some View {
@@ -501,12 +516,126 @@ private struct ProgressBar: View {
     }
 }
 
-/// Name and emoji picture. The emoji shows on the other rider's phone too.
+/// A rider's emoji in a circle, with a green / yellow / red link-quality dot.
+private struct RiderBubble: View {
+    let emoji: String
+    let name: String
+    let signal: Signal?
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ZStack(alignment: .bottomTrailing) {
+                Text(emoji).font(.system(size: 30))
+                    .frame(width: 56, height: 56)
+                    .background(Theme.card, in: Circle())
+                    .overlay(Circle().strokeBorder(signal == nil ? Theme.violet : Color.white.opacity(0.15), lineWidth: 1.5))
+                if let signal {
+                    Circle().fill(color(signal)).frame(width: 14, height: 14)
+                        .overlay(Circle().strokeBorder(Color.black, lineWidth: 2))
+                }
+            }
+            Text(name).font(.caption2).lineLimit(1).frame(maxWidth: 64)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(signal.map { "\(name), \(label($0))" } ?? "You")
+    }
+
+    private func color(_ s: Signal) -> Color {
+        switch s { case .good: .green; case .fair: .yellow; case .poor: .red }
+    }
+    private func label(_ s: Signal) -> String {
+        switch s { case .good: "strong signal"; case .fair: "weak signal"; case .poor: "out of range" }
+    }
+}
+
+/// Opens on Start: everyone nearby who pressed Start, to pick and connect.
+private struct LobbySheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<String> = []
+
+    private var available: [PeerLink.Nearby] { model.nearby.filter { !model.connectedIDs.contains($0.id) } }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if model.nearby.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Searching for riders…").foregroundStyle(Theme.secondary)
+                        }
+                    }
+                    ForEach(model.nearby) { n in
+                        let connected = model.connectedIDs.contains(n.id)
+                        Button {
+                            guard !connected else { return }
+                            if selected.contains(n.id) { selected.remove(n.id) } else { selected.insert(n.id) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text(n.emoji).font(.system(size: 28))
+                                    .frame(width: 44, height: 44)
+                                    .background(Theme.card, in: Circle())
+                                Text(n.name).foregroundStyle(Theme.text)
+                                Spacer()
+                                if connected {
+                                    Label("Connected", systemImage: "checkmark.circle.fill")
+                                        .font(.caption.weight(.semibold)).foregroundStyle(.green)
+                                } else {
+                                    Image(systemName: selected.contains(n.id) ? "checkmark.circle.fill" : "circle")
+                                        .font(.title2).foregroundStyle(Theme.violet)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Nearby riders")
+                } footer: {
+                    Text("Everyone near you who pressed Start shows up here. Riders you connect stay in your group: if someone drops out of range, they rejoin by themselves when they're close again.")
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("Lobby")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    let all = Set(available.map(\.id))
+                    Button(selected == all && !all.isEmpty ? "Clear" : "Select all") {
+                        selected = selected == all ? [] : all
+                    }
+                    .disabled(all.isEmpty)
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    model.connect(Array(selected))
+                    dismiss()
+                } label: {
+                    Text(selected.isEmpty ? "Select riders to connect" : "Connect \(selected.count) rider\(selected.count == 1 ? "" : "s")")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(selected.isEmpty ? AnyShapeStyle(Color.gray.opacity(0.3)) : AnyShapeStyle(Theme.gradient),
+                                    in: RoundedRectangle(cornerRadius: 16))
+                        .foregroundStyle(.white)
+                }
+                .disabled(selected.isEmpty)
+                .padding()
+            }
+            .onChange(of: model.connectedIDs) { _, ids in selected.subtract(ids) }
+        }
+        .tint(Theme.violet)
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// Name and emoji picture. The emoji shows on the other riders' phones too.
 private struct ProfileSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
-    @State private var custom = ""
 
     private static let emojis = ["🏍️", "🛵", "🏁", "🔥", "⚡️", "🚀", "😎", "🤠", "🥷", "🦁", "🐯", "🐺",
                                  "🦅", "🐉", "🦊", "🐼", "👑", "💜", "🌙", "⭐️", "🎧", "🎸", "🤘", "👻",
@@ -514,40 +643,40 @@ private struct ProfileSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    HStack {
-                        Spacer()
-                        Text(model.riderEmoji).font(.system(size: 64))
-                        Spacer()
-                    }
-                }
-                Section("Name") {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(model.riderEmoji).font(.system(size: 72))
+                        .frame(width: 110, height: 110)
+                        .background(Theme.card, in: Circle())
+                        .overlay(Circle().strokeBorder(Theme.violet, lineWidth: 2))
+                        .frame(maxWidth: .infinity)
+
+                    Text("Name").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.secondary)
                     TextField("Rider name", text: $name)
+                        .textInputAutocapitalization(.words)
+                        .padding(12)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
                         .onSubmit { model.rename(name) }
-                }
-                Section("Picture") {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 8), spacing: 10) {
+
+                    Text("Picture").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.secondary)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 10) {
                         ForEach(Self.emojis, id: \.self) { e in
                             Button { model.setEmoji(e) } label: {
-                                Text(e).font(.title2)
-                                    .frame(width: 36, height: 36)
-                                    .background(model.riderEmoji == e ? Theme.violet.opacity(0.35) : .clear,
-                                                in: Circle())
+                                Text(e).font(.system(size: 30))
+                                    .frame(width: 48, height: 48)
+                                    .background(model.riderEmoji == e ? Theme.violet.opacity(0.35) : Theme.card, in: Circle())
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
                         }
                     }
-                    TextField("Or type any emoji", text: $custom)
-                        .onChange(of: custom) { _, v in
-                            if let c = v.last, c.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation || $0.properties.isEmoji && $0.value > 0x238C }) {
-                                model.setEmoji(String(c))
-                            }
-                            if !v.isEmpty { custom = "" }
-                        }
+
+                    Text("Any other emoji").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.secondary)
+                    EmojiField { model.setEmoji($0) }
+                        .frame(height: 48)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
                 }
+                .padding(20)
             }
-            .scrollContentBackground(.hidden)
             .background(Theme.background)
             .navigationTitle("Profile")
             .navigationBarTitleDisplayMode(.inline)
@@ -560,5 +689,52 @@ private struct ProfileSheet: View {
         }
         .tint(Theme.violet)
         .preferredColorScheme(.dark)
+    }
+}
+
+/// A text field that opens the emoji keyboard and takes the emoji you tap.
+private struct EmojiField: UIViewRepresentable {
+    var onPick: (String) -> Void
+
+    func makeUIView(context: Context) -> EmojiTextField {
+        let f = EmojiTextField()
+        f.delegate = context.coordinator
+        f.textAlignment = .center
+        f.font = .systemFont(ofSize: 17)
+        f.textColor = .white
+        f.tintColor = UIColor(Theme.violet)
+        f.attributedPlaceholder = NSAttributedString(string: "Tap here, then pick any emoji",
+                                                     attributes: [.foregroundColor: UIColor(Theme.secondary)])
+        return f
+    }
+
+    func updateUIView(_ uiView: EmojiTextField, context: Context) { context.coordinator.onPick = onPick }
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var onPick: (String) -> Void
+        init(onPick: @escaping (String) -> Void) { self.onPick = onPick }
+
+        func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
+            if let c = string.last(where: \.isEmoji) {
+                onPick(String(c))
+                textField.resignFirstResponder()
+            }
+            return false   // the field stays empty; the picked emoji shows above
+        }
+    }
+}
+
+final class EmojiTextField: UITextField {
+    override var textInputContextIdentifier: String? { "" }
+    override var textInputMode: UITextInputMode? {
+        UITextInputMode.activeInputModes.first { $0.primaryLanguage == "emoji" } ?? super.textInputMode
+    }
+}
+
+private extension Character {
+    var isEmoji: Bool {
+        guard let first = unicodeScalars.first else { return false }
+        return first.properties.isEmojiPresentation || (first.properties.isEmoji && unicodeScalars.count > 1)
     }
 }

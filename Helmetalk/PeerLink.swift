@@ -1,17 +1,34 @@
 import MultipeerConnectivity
 
-/// One-to-one MultipeerConnectivity link that reconnects by itself.
-/// Both phones advertise and browse; only the phone with the smaller id invites,
-/// so the two never cross invitations.
+/// Group link over MultipeerConnectivity (up to 8 phones, every phone talks to every phone).
+///
+/// - Every phone advertises and browses while Helmetalk is started, so everyone who pressed
+///   Start shows up in everyone's lobby (`onNearby`).
+/// - The rider picks people in the lobby; they become the *crew*. Crew lists are shared,
+///   so the whole group knows each other.
+/// - A crew member that drops out (distance) is invited again as soon as they're seen,
+///   so riders rejoin by themselves. Only the phone with the smaller id re-invites,
+///   so two phones never cross invitations; the other one steps in if that doesn't work.
 final class PeerLink: NSObject, @unchecked Sendable {
     static let serviceType = "helmetalk"
+    static let maxPeers = 7   // plus this phone
 
-    let myID = UUID().uuidString
+    struct Nearby: Equatable, Identifiable { let id: String; var name: String; var emoji: String }
 
-    // Callbacks arrive on a background queue.
-    var onConnection: ((Bool, String?) -> Void)?
-    var onData: ((Data) -> Void)?
+    /// Stable per install, so riders recognise each other after a restart.
+    let myID: String = {
+        if let id = UserDefaults.standard.string(forKey: "riderID") { return id }
+        let id = UUID().uuidString
+        UserDefaults.standard.set(id, forKey: "riderID")
+        return id
+    }()
+
+    // Callbacks arrive on the link's queue.
+    var onConnection: ((String, Bool) -> Void)?       // rider id, connected
+    var onData: ((String, Data) -> Void)?             // rider id, data
     var onResource: ((String, URL) -> Void)?
+    var onNearby: (([Nearby]) -> Void)?
+    var onCrew: ((Set<String>) -> Void)?              // crew grew through someone else's invite
 
     private let queue = DispatchQueue(label: "helmetalk.peerlink")
     private let lock = NSLock()
@@ -19,27 +36,39 @@ final class PeerLink: NSObject, @unchecked Sendable {
     private var _session: MCSession?
     private var advertiser: MCNearbyServiceAdvertiser?
     private var browser: MCNearbyServiceBrowser?
+    private var info: [String: String] = [:]
+    private var nearby: [String: (peer: MCPeerID, info: Nearby)] = [:]
+    private var crew: Set<String> = []
+    private var invitedAt: [String: Double] = [:]
+    private var lostSince: [String: Double] = [:]
+    private var timer: DispatchSourceTimer?
 
     private var session: MCSession? {
         get { lock.lock(); defer { lock.unlock() }; return _session }
         set { lock.lock(); _session = newValue; lock.unlock() }
     }
 
-    func start(name: String) {
+    /// Rider ids currently connected.
+    var connectedIDs: [String] { session?.connectedPeers.map(\.displayName) ?? [] }
+
+    func start(name: String, emoji: String, crew: Set<String>) {
         queue.async { [self] in
             stopAll()
-            let display = String(decoding: name.utf8.prefix(60), as: UTF8.self)
-            let pid = MCPeerID(displayName: display.isEmpty ? "Rider" : display)
+            self.crew = crew
+            let pid = MCPeerID(displayName: myID)    // the id is the peer name; names travel separately
             peerID = pid
             newSession()
-            let adv = MCNearbyServiceAdvertiser(peer: pid, discoveryInfo: ["id": myID], serviceType: Self.serviceType)
-            adv.delegate = self
-            adv.startAdvertisingPeer()
-            advertiser = adv
+            info = ["id": myID, "n": String(name.prefix(40)), "e": emoji]
+            startAdvertising()
             let br = MCNearbyServiceBrowser(peer: pid, serviceType: Self.serviceType)
             br.delegate = self
             br.startBrowsingForPeers()
             browser = br
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + 2, repeating: 3)
+            t.setEventHandler { [weak self] in self?.reconnectCrew() }
+            t.resume()
+            timer = t
         }
     }
 
@@ -50,24 +79,58 @@ final class PeerLink: NSObject, @unchecked Sendable {
         }
     }
 
-    func send(_ data: Data?, reliable: Bool) {
-        guard let data, let s = session, !s.connectedPeers.isEmpty else { return }
-        try? s.send(data, toPeers: s.connectedPeers, with: reliable ? .reliable : .unreliable)
+    /// New name or emoji: re-advertise so lobbies show it.
+    func update(name: String, emoji: String) {
+        queue.async { [self] in
+            guard peerID != nil else { return }
+            info = ["id": myID, "n": String(name.prefix(40)), "e": emoji]
+            advertiser?.stopAdvertisingPeer()
+            startAdvertising()
+        }
     }
 
-    func sendFile(_ url: URL, name: String) {
-        guard let s = session, let peer = s.connectedPeers.first else { return }
+    /// Lobby "Connect": invite these riders now and keep them in the crew.
+    func connect(_ ids: [String]) {
+        queue.async { [self] in
+            crew.formUnion(ids)
+            for id in ids { invite(id, force: true) }
+        }
+    }
+
+    func setCrew(_ ids: Set<String>) { queue.async { [self] in crew = ids.subtracting([myID]) } }
+
+    /// Sends to the given riders, or to everyone connected.
+    func send(_ data: Data?, to ids: [String]? = nil, reliable: Bool) {
+        guard let data, let s = session else { return }
+        let peers = ids.map { want in s.connectedPeers.filter { want.contains($0.displayName) } } ?? s.connectedPeers
+        guard !peers.isEmpty else { return }
+        try? s.send(data, toPeers: peers, with: reliable ? .reliable : .unreliable)
+    }
+
+    func sendFile(_ url: URL, name: String, to id: String) {
+        guard let s = session, let peer = s.connectedPeers.first(where: { $0.displayName == id }) else { return }
         s.sendResource(at: url, withName: name, toPeer: peer) { _ in }
     }
 
     // MARK: - Private (on `queue`)
 
+    private func startAdvertising() {
+        guard let pid = peerID else { return }
+        let adv = MCNearbyServiceAdvertiser(peer: pid, discoveryInfo: info, serviceType: Self.serviceType)
+        adv.delegate = self
+        adv.startAdvertisingPeer()
+        advertiser = adv
+    }
+
     private func stopAll() {
+        timer?.cancel(); timer = nil
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
         session?.delegate = nil
         session?.disconnect()
         advertiser = nil; browser = nil; session = nil
+        nearby = [:]; invitedAt = [:]; lostSince = [:]
+        publishNearby()
     }
 
     private func newSession() {
@@ -79,24 +142,54 @@ final class PeerLink: NSObject, @unchecked Sendable {
         session = s
     }
 
-    /// A fresh session and a fresh browse is the most reliable way back from any failure.
-    private func reset() {
-        newSession()
-        browser?.stopBrowsingForPeers()
-        browser?.startBrowsingForPeers()
+    private func isConnected(_ id: String) -> Bool {
+        session?.connectedPeers.contains { $0.displayName == id } ?? false
+    }
+
+    private func invite(_ id: String, force: Bool = false) {
+        guard let s = session, let browser, let found = nearby[id], !isConnected(id),
+              s.connectedPeers.count < Self.maxPeers else { return }
+        let now = Clock.now()
+        if !force, let t = invitedAt[id], now - t < 12 { return }   // an invitation is still pending
+        invitedAt[id] = now
+        let context = try? JSONEncoder().encode(Array(crew.union([myID])))
+        browser.invitePeer(found.peer, to: s, withContext: context, timeout: 10)
+    }
+
+    /// Crew members in range but not connected get invited again (they drifted out and back).
+    private func reconnectCrew() {
+        let now = Clock.now()
+        for id in crew where nearby[id] != nil && !isConnected(id) {
+            let since = lostSince[id] ?? now
+            if lostSince[id] == nil { lostSince[id] = now }
+            // Smaller id invites; the other phone helps if nothing happened for a while.
+            if myID < id || now - since > 15 { invite(id) }
+        }
+    }
+
+    private func publishNearby() {
+        onNearby?(nearby.values.map(\.info).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
     }
 }
 
 extension PeerLink: MCNearbyServiceBrowserDelegate {
     func browser(_ browser: MCNearbyServiceBrowser, foundPeer peer: MCPeerID, withDiscoveryInfo info: [String: String]?) {
         queue.async { [self] in
-            guard browser === self.browser, let s = session, s.connectedPeers.isEmpty,
-                  let theirs = info?["id"], myID < theirs else { return }
-            browser.invitePeer(peer, to: s, withContext: nil, timeout: 10)
+            guard browser === self.browser, let id = info?["id"], id != myID else { return }
+            nearby[id] = (peer, Nearby(id: id, name: info?["n"] ?? "Rider", emoji: info?["e"] ?? "🙂"))
+            publishNearby()
+            if crew.contains(id), myID < id { invite(id) }
         }
     }
 
-    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peer: MCPeerID) {}
+    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peer: MCPeerID) {
+        queue.async { [self] in
+            guard browser === self.browser else { return }
+            let gone = nearby.filter { $0.value.peer == peer }.map(\.key)
+            gone.forEach { nearby[$0] = nil }
+            if !gone.isEmpty { publishNearby() }
+        }
+    }
 
     func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
         queue.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -110,8 +203,11 @@ extension PeerLink: MCNearbyServiceAdvertiserDelegate {
     func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peer: MCPeerID,
                     withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         queue.async { [self] in
-            // Two riders only: refuse anyone else once connected.
-            guard let s = session, s.connectedPeers.isEmpty else { invitationHandler(false, nil); return }
+            guard let s = session, s.connectedPeers.count < Self.maxPeers else { invitationHandler(false, nil); return }
+            // Someone picked us in their lobby (or is re-inviting their crew): join, and learn their crew.
+            let theirs = context.flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? [peer.displayName]
+            let grown = crew.union(theirs).union([peer.displayName]).subtracting([myID])
+            if grown != crew { crew = grown; onCrew?(crew) }
             invitationHandler(true, s)
         }
     }
@@ -128,13 +224,17 @@ extension PeerLink: MCSessionDelegate {
     func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         queue.async { [self] in
             guard session === self.session else { return }
+            let id = peerID.displayName
             switch state {
             case .connected:
-                onConnection?(true, peerID.displayName)
+                invitedAt[id] = nil
+                lostSince[id] = nil
+                onConnection?(id, true)
             case .notConnected:
-                guard session.connectedPeers.isEmpty else { return }
-                onConnection?(false, nil)
-                reset()
+                invitedAt[id] = nil
+                onConnection?(id, false)
+                // A session nobody is left in can get stuck; start clean for the next invite.
+                if session.connectedPeers.isEmpty { newSession() }
             default:
                 break
             }
@@ -142,7 +242,7 @@ extension PeerLink: MCSessionDelegate {
     }
 
     func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
-        onData?(data)
+        onData?(peerID.displayName, data)
     }
 
     func session(_ session: MCSession, didFinishReceivingResourceWithName name: String, fromPeer peerID: MCPeerID,

@@ -2,7 +2,7 @@ import AVFoundation
 
 /// One AVAudioEngine for everything:
 ///   mic → sink node (every IO cycle, ~5 ms) → 16 kHz µ-law frames (10 ms) → `onMicFrame`
-///   received voice → adaptive jitter buffer (from 20 ms) → voice player node   (Rider volume)
+///   each rider's voice → own adaptive jitter buffer (from 20 ms) → own player node (Rider volume)
 ///   local song file → music player node                   (Music volume)
 /// Voice processing is on, so the mic has echo cancellation against our own output.
 /// On any route/config change, interruption or media reset the whole engine is rebuilt.
@@ -28,7 +28,9 @@ final class AudioEngine: @unchecked Sendable {
     private let voiceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: voiceRate,
                                             channels: 1, interleaved: false)!
     private var engine: AVAudioEngine?
-    private var voicePlayer: AVAudioPlayerNode?
+    /// One player node per talking rider (MultipeerConnectivity allows 8 phones per group).
+    private var voicePool: [AVAudioPlayerNode] = []
+    static let maxRiders = 8
     private var musicPlayer: AVAudioPlayerNode?
     private var musicFile: AVAudioFile?
     private var musicURL: URL?
@@ -43,16 +45,9 @@ final class AudioEngine: @unchecked Sendable {
 
     // Voice receive state (only touched on voiceQueue).
     private let voiceQueue = DispatchQueue(label: "helmetalk.voice")
-    private var jitter: [AVAudioPCMBuffer] = []
-    private var queuedFrames = 0
-    private var buffering = true
-    private var lastSeq: UInt32?
-    private var generation = 0
-    private var voiceTarget: AVAudioPlayerNode?
+    private var streams: [String: VoiceStream] = [:]
+    private var players: [AVAudioPlayerNode] = []   // voiceQueue's copy of the pool
     private var voiceGain: Float = 0.8
-    private var prebuffer = 2                    // packets (10 ms each) to collect before playing
-    private var underrunAt: Double = 0
-    private var lastPrebufferChange: Double = 0
     private let sendQueue = DispatchQueue(label: "helmetalk.send", qos: .userInteractive)
 
     // MARK: Lifecycle (main thread)
@@ -75,7 +70,7 @@ final class AudioEngine: @unchecked Sendable {
         enabled = false
         rebuildWork?.cancel()
         teardown()
-        voiceQueue.sync { resetVoiceLocked(target: nil) }
+        voiceQueue.sync { resetVoiceLocked(players: []) }
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
@@ -122,7 +117,7 @@ final class AudioEngine: @unchecked Sendable {
         if sameInput {
             if !e.isRunning {
                 configureSession()
-                if (try? e.start()) != nil { voicePlayer?.play(); isRunning = true; onRebuilt?() }
+                if (try? e.start()) != nil { voicePool.forEach { $0.play() }; isRunning = true; onRebuilt?() }
                 else { scheduleRebuild() }
             }
             return
@@ -151,7 +146,8 @@ final class AudioEngine: @unchecked Sendable {
         }
         engine = nil
         musicPlayer = nil
-        voicePlayer = nil
+        voicePool = []
+        voiceQueue.sync { resetVoiceLocked(players: []) }
         musicFile = nil
         musicURL = nil
         isRunning = false
@@ -181,13 +177,15 @@ final class AudioEngine: @unchecked Sendable {
             input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
         }
 
-        let voice = AVAudioPlayerNode()
+        let pool = (0..<Self.maxRiders - 1).map { _ in AVAudioPlayerNode() }
         let music = AVAudioPlayerNode()
-        e.attach(voice)
+        for v in pool {
+            e.attach(v)
+            e.connect(v, to: e.mainMixerNode, format: voiceFormat)
+            v.volume = 1   // loudness is applied as gain while decoding (can go above 1)
+        }
         e.attach(music)
-        e.connect(voice, to: e.mainMixerNode, format: voiceFormat)
         e.connect(music, to: e.mainMixerNode, format: AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
-        voice.volume = 1   // loudness is applied as gain while decoding (can go above 1)
         music.volume = musicVolume
 
         installMicSink(on: e)
@@ -195,15 +193,15 @@ final class AudioEngine: @unchecked Sendable {
         e.prepare()
         do {
             try e.start()
-            voice.play()
+            pool.forEach { $0.play() }
             isRunning = true
         } catch {
             isRunning = false
         }
         engine = e
-        voicePlayer = voice
+        voicePool = pool
         musicPlayer = music
-        voiceQueue.sync { resetVoiceLocked(target: voice) }
+        voiceQueue.sync { resetVoiceLocked(players: pool) }
         updateVoiceGain()
 
         configObserver = NotificationCenter.default.addObserver(
@@ -239,66 +237,84 @@ final class AudioEngine: @unchecked Sendable {
 
     // MARK: Network → speaker (any thread)
 
-    func receiveVoice(seq: UInt32, payload: [UInt8]) {
+    /// `from` identifies the rider; each rider gets their own jitter buffer and player.
+    func receiveVoice(from rider: String, seq: UInt32, payload: [UInt8]) {
         voiceQueue.async { [self] in
-            guard let player = voiceTarget, isRunning, !payload.isEmpty else { return }
-            if let last = lastSeq, seq <= last, last - seq < 100 { return }   // late or duplicate
-            lastSeq = seq
-            if Double(queuedFrames) > Self.voiceRate * Self.maxQueued { return } // keep latency bounded
+            guard isRunning, !payload.isEmpty, let v = stream(for: rider) else { return }
+            if let last = v.lastSeq, seq <= last, last - seq < 100 { return }   // late or duplicate
+            v.lastSeq = seq
+            let now = Clock.now()
+            v.lastHeard = now
+            if Double(v.queuedFrames) > Self.voiceRate * Self.maxQueued { return } // keep latency bounded
 
             guard let buf = AVAudioPCMBuffer(pcmFormat: voiceFormat, frameCapacity: AVAudioFrameCount(payload.count)),
                   let ch = buf.floatChannelData?[0] else { return }
             buf.frameLength = AVAudioFrameCount(payload.count)
             let g = voiceGain
             for (i, b) in payload.enumerated() {
-                let v = MuLaw.decodeTable[Int(b)] * g
-                ch[i] = g > 1 ? tanhf(v) : v                     // soft limit when boosted
+                let x = MuLaw.decodeTable[Int(b)] * g
+                ch[i] = g > 1 ? tanhf(x) : x                     // soft limit when boosted
             }
 
-            let now = Clock.now()
-            jitter.append(buf)
-            if buffering {
+            v.jitter.append(buf)
+            if v.buffering {
                 // A short gap means the network was late (not a muted mic): buffer a bit more.
-                if jitter.count == 1, underrunAt > 0, now - underrunAt < 0.25 {
-                    prebuffer = min(8, prebuffer + 1); lastPrebufferChange = now
+                if v.jitter.count == 1, v.underrunAt > 0, now - v.underrunAt < 0.25 {
+                    v.prebuffer = min(8, v.prebuffer + 1); v.lastPrebufferChange = now
                 }
-                guard jitter.count >= prebuffer else { return }
-                buffering = false
-                underrunAt = 0
+                guard v.jitter.count >= v.prebuffer else { return }
+                v.buffering = false
+                v.underrunAt = 0
             }
-            if now - lastPrebufferChange > 20, prebuffer > 2 {   // network calm again: tighten
-                prebuffer -= 1; lastPrebufferChange = now
+            if now - v.lastPrebufferChange > 20, v.prebuffer > 2 {   // network calm again: tighten
+                v.prebuffer -= 1; v.lastPrebufferChange = now
             }
-            for b in jitter { schedule(b, on: player) }
-            jitter.removeAll()
+            for b in v.jitter { schedule(b, on: v) }
+            v.jitter.removeAll()
         }
     }
 
-    func resetVoice() {
-        voiceQueue.async { [self] in resetVoiceLocked(target: voiceTarget) }
+    /// Forget one rider's stream (they left), or everyone's.
+    func resetVoice(_ rider: String? = nil) {
+        voiceQueue.async { [self] in
+            if let rider { streams[rider]?.alive = false; streams[rider] = nil }
+            else { resetVoiceLocked(players: players) }
+        }
     }
 
-    private func resetVoiceLocked(target: AVAudioPlayerNode?) {
-        generation += 1
-        voiceTarget = target
-        jitter.removeAll()
-        queuedFrames = 0
-        buffering = true
-        lastSeq = nil
+    private func resetVoiceLocked(players: [AVAudioPlayerNode]) {
+        streams.values.forEach { $0.alive = false }
+        streams = [:]
+        self.players = players
     }
 
-    private func schedule(_ buf: AVAudioPCMBuffer, on player: AVAudioPlayerNode) {
+    private func stream(for rider: String) -> VoiceStream? {
+        if let v = streams[rider] { return v }
+        let used = Set(streams.values.map { ObjectIdentifier($0.player) })
+        var player = players.first { !used.contains(ObjectIdentifier($0)) }
+        if player == nil, let (key, old) = streams.min(by: { $0.value.lastHeard < $1.value.lastHeard }),
+           Clock.now() - old.lastHeard > 2 {
+            old.alive = false
+            streams[key] = nil
+            player = old.player
+        }
+        guard let player else { return nil }
+        let v = VoiceStream(player: player)
+        streams[rider] = v
+        return v
+    }
+
+    private func schedule(_ buf: AVAudioPCMBuffer, on v: VoiceStream) {
         let n = Int(buf.frameLength)
-        let gen = generation
-        queuedFrames += n
-        player.scheduleBuffer(buf) { [weak self] in
+        v.queuedFrames += n
+        v.player.scheduleBuffer(buf) { [weak self, weak v] in
             guard let self else { return }
             self.voiceQueue.async {
-                guard gen == self.generation else { return }
-                self.queuedFrames = max(0, self.queuedFrames - n)
-                if self.queuedFrames == 0 {                      // underrun: re-fill before playing
-                    self.buffering = true
-                    self.underrunAt = Clock.now()
+                guard let v, v.alive else { return }
+                v.queuedFrames = max(0, v.queuedFrames - n)
+                if v.queuedFrames == 0 {                      // underrun: re-fill before playing
+                    v.buffering = true
+                    v.underrunAt = Clock.now()
                 }
             }
         }
@@ -422,4 +438,19 @@ private final class MicPacketizer {
         x = pos - Double(n)
         prev = scratch[n - 1]
     }
+}
+
+/// One rider's incoming voice (only touched on the voice queue).
+private final class VoiceStream {
+    let player: AVAudioPlayerNode
+    var jitter: [AVAudioPCMBuffer] = []
+    var queuedFrames = 0
+    var buffering = true
+    var lastSeq: UInt32?
+    var prebuffer = 2                    // packets (10 ms each) to collect before playing
+    var underrunAt: Double = 0
+    var lastPrebufferChange: Double = 0
+    var lastHeard: Double = 0
+    var alive = true
+    init(player: AVAudioPlayerNode) { self.player = player }
 }
