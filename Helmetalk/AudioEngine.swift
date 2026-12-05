@@ -59,7 +59,7 @@ final class AudioEngine: @unchecked Sendable {
         #if os(iOS)
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playAndRecord, mode: .default,
-                           options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+                           options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker])
         try? s.setPreferredIOBufferDuration(0.01)
         try? s.setActive(true)
         #endif
