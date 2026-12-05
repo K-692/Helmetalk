@@ -147,7 +147,7 @@ DEVICES="$(/usr/bin/python3 - "$JSON" <<'PY'
 import json, sys
 for d in json.load(open(sys.argv[1])).get("result", {}).get("devices", []):
     hw, cp, dp = d.get("hardwareProperties", {}), d.get("connectionProperties", {}), d.get("deviceProperties", {})
-    if hw.get("platform") != "iOS" or hw.get("reality") == "virtual": continue
+    if hw.get("platform") != "iOS" or hw.get("reality", "physical") != "physical": continue
     reachable = cp.get("pairingState") == "paired" and cp.get("tunnelState") != "unavailable"
     print("\t".join([d.get("identifier", ""), hw.get("udid", ""), dp.get("name", "iPhone"),
                      str(dp.get("developerModeStatus", "unknown")), "yes" if reachable else "no"]))
@@ -230,7 +230,7 @@ ok "Built."
 FAILED=0; DONE=()
 for d in "${READY[@]}"; do
     IFS='|' read -r ident _ name <<< "$d"
-    say "Installing on $name…"
+    say "Installing on ${name}…"
     if out="$(xcrun devicectl device install app --device "$ident" "$APP" 2>&1)"; then
         ok "Installed on $name."; DONE+=("$name")
     else
