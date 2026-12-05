@@ -1,16 +1,15 @@
 import AVFoundation
 
 /// One AVAudioEngine for everything:
-///   mic → 16 kHz µ-law frames (20 ms) → `onMicFrame`
-///   received voice → jitter buffer → voice player node   (Rider volume)
+///   mic → sink node (every IO cycle, ~5 ms) → 16 kHz µ-law frames (10 ms) → `onMicFrame`
+///   received voice → adaptive jitter buffer (from 20 ms) → voice player node   (Rider volume)
 ///   local song file → music player node                   (Music volume)
 /// Voice processing is on, so the mic has echo cancellation against our own output.
 /// On any route/config change, interruption or media reset the whole engine is rebuilt.
 final class AudioEngine: @unchecked Sendable {
     static let voiceRate = 16_000.0
-    static let frameSamples = 320                // 20 ms
-    private static let jitterPackets = 4         // ~80 ms before playback starts
-    private static let maxQueued = 0.3           // drop voice beyond 300 ms of backlog
+    static let frameSamples = 160                // 10 ms per packet
+    private static let maxQueued = 0.15          // drop voice beyond 150 ms of backlog
 
     var onMicFrame: ((UInt32, [UInt8]) -> Void)?  // audio thread
     var onRebuilt: (() -> Void)?                  // main thread
@@ -19,7 +18,11 @@ final class AudioEngine: @unchecked Sendable {
     private(set) var isRunning = false
     private(set) var musicDuration: Double = 0
 
-    var voiceVolume: Float = 0.8 { didSet { voicePlayer?.volume = voiceVolume } }
+    var voiceVolume: Float = 0.8 { didSet { updateVoiceGain() } }
+    /// While YouTube plays, the Music slider is the phone volume; raise the voice by the
+    /// same amount so the rider's voice stays at the same loudness.
+    var keepVoiceSteady = false { didSet { updateVoiceGain() } }
+    private var systemVolume: Float = 1
     var musicVolume: Float = 0.6 { didSet { musicPlayer?.volume = musicVolume } }
 
     private let voiceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: voiceRate,
@@ -46,6 +49,11 @@ final class AudioEngine: @unchecked Sendable {
     private var lastSeq: UInt32?
     private var generation = 0
     private var voiceTarget: AVAudioPlayerNode?
+    private var voiceGain: Float = 0.8
+    private var prebuffer = 2                    // packets (10 ms each) to collect before playing
+    private var underrunAt: Double = 0
+    private var lastPrebufferChange: Double = 0
+    private let sendQueue = DispatchQueue(label: "helmetalk.send", qos: .userInteractive)
 
     // MARK: Lifecycle (main thread)
 
@@ -78,7 +86,7 @@ final class AudioEngine: @unchecked Sendable {
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playAndRecord, mode: .default,
                            options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers])
-        try? s.setPreferredIOBufferDuration(0.01)
+        try? s.setPreferredIOBufferDuration(0.005)   // ~5 ms audio cycles: lowest practical latency
         try? s.setActive(true)
         #endif
     }
@@ -138,7 +146,6 @@ final class AudioEngine: @unchecked Sendable {
         if let o = configObserver { NotificationCenter.default.removeObserver(o) }
         configObserver = nil
         if let e = engine {
-            e.inputNode.removeTap(onBus: 0)
             e.stop()
         }
         engine = nil
@@ -161,10 +168,11 @@ final class AudioEngine: @unchecked Sendable {
         voiceProcessingOn = vp
         #if os(iOS)
         let route = AVAudioSession.sharedInstance().currentRoute
-        print("[HT] build vp=\(vp) out=\(route.outputs.map(\.portType.rawValue)) in=\(route.inputs.map(\.portType.rawValue)) category=\(AVAudioSession.sharedInstance().category.rawValue)")
+        print("[HT] build vp=\(vp) out=\(route.outputs.map(\.portType.rawValue)) in=\(route.inputs.map(\.portType.rawValue)) io=\(AVAudioSession.sharedInstance().ioBufferDuration)")
         if volumeObservation == nil {
-            volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) { s, _ in
-                print("[HT] phone volume=\(s.outputVolume)")
+            volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) { [weak self] s, _ in
+                let v = s.outputVolume
+                DispatchQueue.main.async { self?.systemVolume = v; self?.updateVoiceGain() }
             }
         }
         #endif
@@ -178,10 +186,10 @@ final class AudioEngine: @unchecked Sendable {
         e.attach(music)
         e.connect(voice, to: e.mainMixerNode, format: voiceFormat)
         e.connect(music, to: e.mainMixerNode, format: AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
-        voice.volume = voiceVolume
+        voice.volume = 1   // loudness is applied as gain while decoding (can go above 1)
         music.volume = musicVolume
 
-        installMicTap(on: input)
+        installMicSink(on: e)
 
         e.prepare()
         do {
@@ -195,6 +203,7 @@ final class AudioEngine: @unchecked Sendable {
         voicePlayer = voice
         musicPlayer = music
         voiceQueue.sync { resetVoiceLocked(target: voice) }
+        updateVoiceGain()
 
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: e, queue: .main) { [weak self] _ in
@@ -206,40 +215,25 @@ final class AudioEngine: @unchecked Sendable {
 
     // MARK: Mic → network
 
-    private func installMicTap(on input: AVAudioInputNode) {
+    /// The sink node is called on every audio IO cycle (~5 ms), unlike a tap (often ~100 ms chunks).
+    private func installMicSink(on e: AVAudioEngine) {
+        let input = e.inputNode
         let inFormat = input.outputFormat(forBus: 0)
         tapFormat = (inFormat.sampleRate, inFormat.channelCount)
         guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
-              let converter = AVAudioConverter(from: inFormat, to: voiceFormat) else { return }
-        let outFormat = voiceFormat
-        let ratio = Self.voiceRate / inFormat.sampleRate
-        var pending: [Float] = []
-        var seq: UInt32 = 0
-
-        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
-            guard let self, let send = self.onMicFrame else { return }
-            if self.micMuted { pending.removeAll(); return }
-
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-            guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
-            var fed = false
-            var error: NSError?
-            converter.convert(to: out, error: &error) { _, status in
-                if fed { status.pointee = .noDataNow; return nil }
-                fed = true
-                status.pointee = .haveData
-                return buffer
+              inFormat.commonFormat == .pcmFormatFloat32 else { return }
+        let packer = MicPacketizer(inputRate: inFormat.sampleRate, frame: Self.frameSamples)
+        let sink = AVAudioSinkNode { [weak self] _, frameCount, list in
+            guard let self, let send = self.onMicFrame, !self.micMuted else { return noErr }
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
+            guard let data = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            packer.process(data, count: Int(frameCount)) { seq, frame in
+                self.sendQueue.async { send(seq, frame) }   // never block the audio thread on the network
             }
-            guard error == nil, let ch = out.floatChannelData?[0] else { return }
-            pending.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(out.frameLength)))
-
-            while pending.count >= Self.frameSamples {
-                let frame = pending.prefix(Self.frameSamples).map(MuLaw.encode)
-                pending.removeFirst(Self.frameSamples)
-                send(seq, frame)
-                seq &+= 1
-            }
+            return noErr
         }
+        e.attach(sink)
+        e.connect(input, to: sink, format: inFormat)
     }
 
     // MARK: Network → speaker (any thread)
@@ -247,19 +241,32 @@ final class AudioEngine: @unchecked Sendable {
     func receiveVoice(seq: UInt32, payload: [UInt8]) {
         voiceQueue.async { [self] in
             guard let player = voiceTarget, isRunning, !payload.isEmpty else { return }
-            if let last = lastSeq, seq <= last, last - seq < 50 { return }   // late or duplicate
+            if let last = lastSeq, seq <= last, last - seq < 100 { return }   // late or duplicate
             lastSeq = seq
             if Double(queuedFrames) > Self.voiceRate * Self.maxQueued { return } // keep latency bounded
 
             guard let buf = AVAudioPCMBuffer(pcmFormat: voiceFormat, frameCapacity: AVAudioFrameCount(payload.count)),
                   let ch = buf.floatChannelData?[0] else { return }
             buf.frameLength = AVAudioFrameCount(payload.count)
-            for (i, b) in payload.enumerated() { ch[i] = MuLaw.decodeTable[Int(b)] }
+            let g = voiceGain
+            for (i, b) in payload.enumerated() {
+                let v = MuLaw.decodeTable[Int(b)] * g
+                ch[i] = g > 1 ? tanhf(v) : v                     // soft limit when boosted
+            }
 
+            let now = Clock.now()
             jitter.append(buf)
             if buffering {
-                guard jitter.count >= Self.jitterPackets else { return }
+                // A short gap means the network was late (not a muted mic): buffer a bit more.
+                if jitter.count == 1, underrunAt > 0, now - underrunAt < 0.25 {
+                    prebuffer = min(8, prebuffer + 1); lastPrebufferChange = now
+                }
+                guard jitter.count >= prebuffer else { return }
                 buffering = false
+                underrunAt = 0
+            }
+            if now - lastPrebufferChange > 20, prebuffer > 2 {   // network calm again: tighten
+                prebuffer -= 1; lastPrebufferChange = now
             }
             for b in jitter { schedule(b, on: player) }
             jitter.removeAll()
@@ -288,7 +295,10 @@ final class AudioEngine: @unchecked Sendable {
             self.voiceQueue.async {
                 guard gen == self.generation else { return }
                 self.queuedFrames = max(0, self.queuedFrames - n)
-                if self.queuedFrames == 0 { self.buffering = true }   // underrun: re-fill before playing
+                if self.queuedFrames == 0 {                      // underrun: re-fill before playing
+                    self.buffering = true
+                    self.underrunAt = Clock.now()
+                }
             }
         }
     }
@@ -336,6 +346,12 @@ final class AudioEngine: @unchecked Sendable {
                 AVAudioTime.seconds(forHostTime: nodeTime.hostTime) + outputLatency)
     }
 
+    private func updateVoiceGain() {
+        let steady = keepVoiceSteady && !voiceProcessingOn
+        let g = steady ? min(8, voiceVolume / max(systemVolume, 0.05)) : voiceVolume
+        voiceQueue.async { self.voiceGain = g }
+    }
+
     private func wantsVoiceProcessing() -> Bool {
         #if os(iOS)
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
@@ -352,5 +368,54 @@ final class AudioEngine: @unchecked Sendable {
         #else
         return 0
         #endif
+    }
+}
+
+/// Mic samples → 16 kHz mono → fixed-size µ-law frames. Runs on the audio thread:
+/// no locks; buffers are reserved up front.
+private final class MicPacketizer {
+    private let step: Double            // input samples per output sample
+    private let frame: Int
+    private let lowpass: Float
+    private var x: Double = 0           // read position; -1 means the previous buffer's last sample
+    private var prev: Float = 0
+    private var filterState: Float = 0
+    private var scratch = [Float](repeating: 0, count: 4096)
+    private var out: [Float] = []
+    private var seq: UInt32 = 0
+
+    init(inputRate: Double, frame: Int) {
+        step = inputRate / AudioEngine.voiceRate
+        self.frame = frame
+        // One-pole low-pass near 7 kHz against aliasing when downsampling.
+        lowpass = Float(1 - exp(-2 * Double.pi * 7000 / inputRate))
+        out.reserveCapacity(frame * 4)
+    }
+
+    func process(_ p: UnsafePointer<Float>, count n: Int, emit: (UInt32, [UInt8]) -> Void) {
+        guard n > 0 else { return }
+        if scratch.count < n { scratch = [Float](repeating: 0, count: n) }
+        var f = filterState
+        for i in 0..<n { f += lowpass * (p[i] - f); scratch[i] = f }
+        filterState = f
+
+        var pos = x
+        while pos < Double(n - 1) {
+            let i0 = Int(pos.rounded(.down))
+            let frac = Float(pos - Double(i0))
+            let a = i0 < 0 ? prev : scratch[i0]
+            let b = scratch[i0 + 1]
+            out.append(a + (b - a) * frac)
+            pos += step
+            if out.count >= frame {
+                var bytes = [UInt8](repeating: 0, count: frame)
+                for k in 0..<frame { bytes[k] = MuLaw.encode(out[k]) }
+                out.removeFirst(frame)
+                emit(seq, bytes)
+                seq &+= 1
+            }
+        }
+        x = pos - Double(n)
+        prev = scratch[n - 1]
     }
 }
