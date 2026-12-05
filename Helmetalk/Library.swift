@@ -1,0 +1,41 @@
+import Foundation
+
+/// Songs live as plain files in the app's Documents folder (also visible in the Files app).
+/// A track's id is its file name.
+enum Library {
+    static let extensions: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "caf", "flac"]
+
+    static var folder: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+
+    static func tracks() -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names
+            .filter { extensions.contains(($0 as NSString).pathExtension.lowercased()) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    static func url(for name: String) -> URL? {
+        guard let safe = sanitize(name) else { return nil }
+        let url = folder.appendingPathComponent(safe)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Copies a file into the library. `name` overrides the file name (used for received songs).
+    @discardableResult
+    static func add(_ source: URL, name: String? = nil) -> Bool {
+        guard let safe = sanitize(name ?? source.lastPathComponent) else { return false }
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let dest = folder.appendingPathComponent(safe)
+        try? FileManager.default.removeItem(at: dest)
+        return (try? FileManager.default.copyItem(at: source, to: dest)) != nil
+    }
+
+    /// Only a bare audio file name is accepted (never a path).
+    private static func sanitize(_ name: String) -> String? {
+        let base = (name as NSString).lastPathComponent
+        guard base == name, !base.hasPrefix("."),
+              extensions.contains((base as NSString).pathExtension.lowercased()) else { return nil }
+        return base
+    }
+}
