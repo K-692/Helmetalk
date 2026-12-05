@@ -209,6 +209,45 @@ restore_profiles() {
     rm -rf "$STATE/profiles-backup"
 }
 
+# Newest cached profile for this app that is valid for > 2 hours and lists every given device.
+find_valid_profile() {
+    local dir p
+    for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+        for p in "$dir"/*.mobileprovision; do [[ -f "$p" ]] && echo "$p"; done
+    done | /usr/bin/python3 -c '
+import plistlib, subprocess, sys, datetime as dt
+want, appid = set(sys.argv[2:]), sys.argv[1]
+best = None
+for path in sys.stdin.read().split("\n"):
+    if not path: continue
+    try:
+        raw = subprocess.run(["security", "cms", "-D", "-i", path], capture_output=True).stdout
+        p = plistlib.loads(raw)
+    except Exception: continue
+    if p.get("Entitlements", {}).get("application-identifier") != appid: continue
+    exp = p["ExpirationDate"].replace(tzinfo=dt.timezone.utc)
+    if (exp - dt.datetime.now(dt.timezone.utc)).total_seconds() < 7200: continue
+    if not want.issubset(set(p.get("ProvisionedDevices", []))): continue
+    if best is None or exp > best[0]: best = (exp, path)
+print(best[1] if best else "")' "$TEAM_ID.$BUNDLE_ID" "$@"
+}
+
+# Build unsigned, embed the profile and sign with the matching development certificate.
+sign_with_profile() {
+    local profile="$1" ent="$STATE/entitlements.plist" ident
+    "$XB" -project "$ROOT/Helmetalk.xcodeproj" -scheme Helmetalk -configuration Release \
+        -destination generic/platform=iOS -derivedDataPath "$BUILD" \
+        PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CODE_SIGNING_ALLOWED=NO YOUTUBE_API_KEY="$YOUTUBE_API_KEY" \
+        build >> "$STATE/build.log" 2>&1 || return 1
+    cp "$profile" "$APP/embedded.mobileprovision" || return 1
+    security cms -D -i "$profile" | plutil -extract Entitlements xml1 -o "$ent" - || return 1
+    # The profile allows "TEAM.*"; the app itself must name a concrete group, as Xcode does.
+    plutil -replace keychain-access-groups -json "[\"$TEAM_ID.$BUNDLE_ID\"]" "$ent" || return 1
+    ident="$(security find-identity -p codesigning | awk '/Apple Development/{print $2; exit}')"
+    [[ -n "$ident" ]] || return 1
+    codesign --force --sign "$ident" --entitlements "$ent" --timestamp=none --generate-entitlement-der "$APP" >> "$STATE/build.log" 2>&1
+}
+
 DEST_ARGS=(); for d in "${READY[@]}"; do IFS='|' read -r _ udid _ <<< "$d"; DEST_ARGS+=(-destination "id=$udid"); done
 
 say "Building Helmetalk for ${#READY[@]} device(s)…"
@@ -220,11 +259,20 @@ if ! "$XB" -project "$ROOT/Helmetalk.xcodeproj" -scheme Helmetalk -configuration
         build > "$STATE/build.log" 2>&1; then
     restore_profiles
     if grep -qE "No Accounts|missing Xcode-Username|session has expired|sign in" "$STATE/build.log"; then
-        $AUTO || open -a "$XCODE_APP"
-        die "Xcode is signed out of your Apple ID. Open Xcode › Settings › Accounts, sign in again (remove and re-add the account if it shows an error), then run this again."
+        # Xcode lost the Apple ID. If the current profile is still valid and covers these
+        # phones, sign with it directly: the app installs now, only the 7 days don't restart.
+        UDIDS=(); for d in "${READY[@]}"; do IFS='|' read -r _ udid _ <<< "$d"; UDIDS+=("$udid"); done
+        PROFILE="$(find_valid_profile "${UDIDS[@]}")"
+        if [[ -z "$PROFILE" ]] || ! sign_with_profile "$PROFILE"; then
+            $AUTO || open -a "$XCODE_APP"
+            die "Xcode is signed out of your Apple ID. Open Xcode › Settings › Accounts, sign in again (remove and re-add the account if it shows an error), then run this again."
+        fi
+        warn "Xcode is signed out of your Apple ID, so this install reuses the current signing (not renewed)."
+        warn "Before it expires, sign in again in Xcode › Settings › Accounts so renewal works."
+    else
+        grep -E "error:" "$STATE/build.log" | sort -u | head -15
+        die "Build failed. Full log: $STATE/build.log"
     fi
-    grep -E "error:" "$STATE/build.log" | sort -u | head -15
-    die "Build failed. Full log: $STATE/build.log"
 fi
 rm -rf "$STATE/profiles-backup"
 ok "Built."
