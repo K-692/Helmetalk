@@ -22,8 +22,7 @@ struct ContentView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var phase
     @State private var showSongs = false
-    @State private var renaming = false
-    @State private var newName = ""
+    @State private var editingProfile = false
     @State private var confirmStop = false
 
     var body: some View {
@@ -46,11 +45,7 @@ struct ContentView: View {
         .tint(Theme.violet)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSongs) { SongsSheet().environment(model) }
-        .alert("Your rider name", isPresented: $renaming) {
-            TextField("Name", text: $newName)
-            Button("Save") { model.rename(newName) }
-            Button("Cancel", role: .cancel) {}
-        }
+        .sheet(isPresented: $editingProfile) { ProfileSheet().environment(model) }
         .onAppear { model.start() }
         .confirmationDialog("Stop Helmetalk?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Stop", role: .destructive) { model.stopRide() }
@@ -66,11 +61,21 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Image("Logo").resizable().scaledToFit().frame(width: 40, height: 32)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(model.online ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color.gray.opacity(0.5)))
-                        .frame(width: 9, height: 9)
-                    Text(statusText).font(.subheadline.weight(.semibold)).lineLimit(1)
+                if model.active && model.online {
+                    // Connected: "you 🔁 your rider"
+                    HStack(spacing: 6) {
+                        Text(model.riderEmoji).font(.title2)
+                        Text("🔁").font(.subheadline)
+                        Text(model.peerEmoji ?? "🙂").font(.title2)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Connected with \(model.peerName ?? "rider")")
+                    Text(model.peerName ?? "Rider").font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+                } else {
+                    HStack(spacing: 6) {
+                        Circle().fill(Color.gray.opacity(0.5)).frame(width: 9, height: 9)
+                        Text(statusText).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    }
                 }
                 if model.micDenied {
                     Text("Microphone is off. Allow it in Settings.")
@@ -88,34 +93,32 @@ struct ContentView: View {
                 }
                 .accessibilityLabel("Stop Helmetalk")
             }
-            Button {
-                newName = model.riderName
-                renaming = true
-            } label: {
-                Image(systemName: "person.crop.circle").font(.title2)
+            Button { editingProfile = true } label: {
+                Text(model.riderEmoji).font(.title2)
+                    .frame(width: 40, height: 40)
+                    .background(Theme.violet.opacity(0.2), in: Circle())
             }
-            .accessibilityLabel("Your rider name: \(model.riderName)")
+            .accessibilityLabel("Your profile: \(model.riderName)")
         }
     }
 
     private var statusText: String {
         if !model.active { return "Stopped" }
-        if model.online { return "Riding with \(model.peerName ?? "rider") · Online" }
         if model.connected { return "Connecting…" }
-        return "Looking for a rider…"
+        return "Searching…"
     }
 
     private var nowPlaying: some View {
         VStack(spacing: 12) {
             if model.isYouTube {
-                // The YouTube player has to stay visible while it plays.
+                // Kept small: YouTube only plays while its player is on screen.
                 YouTubeView(player: model.youtube)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 200)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .frame(width: 128, height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             } else {
-                Image("Logo").resizable().scaledToFit().frame(maxHeight: 150)
+                Image("Logo").resizable().scaledToFit().frame(maxHeight: 110)
                     .accessibilityHidden(true)
             }
 
@@ -270,7 +273,7 @@ private struct SongsSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if showingResults { resultsSection } else { queueSection; songsSection; offlineSection }
+                if showingResults { resultsSection } else { queueSection; songsSection; localSection; offlineSection }
             }
             .scrollContentBackground(.hidden)
             .background(Theme.background)
@@ -341,8 +344,8 @@ private struct SongsSheet: View {
 
     private var songsSection: some View {
         Section {
-            ForEach(model.songs) { song in
-                SongRow(title: song.title, subtitle: song.artist ?? (song.videoID == nil ? "On this iPhone" : nil),
+            ForEach(model.state.recent) { song in
+                SongRow(title: song.title, subtitle: song.artist,
                         thumbnail: nil, playing: model.state.track == song.id) {
                     model.playNow(song); dismiss()
                 } actions: { songMenu(song) }
@@ -351,9 +354,28 @@ private struct SongsSheet: View {
                 }
             }
         } header: {
-            Text("Your songs")
+            Text("Recently played")
         } footer: {
-            if model.songs.isEmpty { Text("Songs you play or queue appear here.") }
+            Text(model.state.recent.isEmpty ? "Songs you play or queue appear here."
+                 : "Shared with your rider. Swipe left to remove a song for both of you.")
+        }
+    }
+
+    private var localSongs: [Song] { model.songs.filter { $0.videoID == nil } }
+
+    @ViewBuilder private var localSection: some View {
+        if !localSongs.isEmpty {
+            Section {
+                ForEach(localSongs) { song in
+                    SongRow(title: song.title, subtitle: "On this iPhone", thumbnail: nil,
+                            playing: model.state.track == song.id) {
+                        model.playNow(song); dismiss()
+                    } actions: { songMenu(song) }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) { model.remove(song) } label: { Label("Remove", systemImage: "trash") }
+                    }
+                }
+            } header: { Text("Audio files") }
         }
     }
 
@@ -476,5 +498,67 @@ private struct ProgressBar: View {
         }
         .frame(height: 24)
         .accessibilityLabel("Song position")
+    }
+}
+
+/// Name and emoji picture. The emoji shows on the other rider's phone too.
+private struct ProfileSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var custom = ""
+
+    private static let emojis = ["🏍️", "🛵", "🏁", "🔥", "⚡️", "🚀", "😎", "🤠", "🥷", "🦁", "🐯", "🐺",
+                                 "🦅", "🐉", "🦊", "🐼", "👑", "💜", "🌙", "⭐️", "🎧", "🎸", "🤘", "👻",
+                                 "😀", "😇", "🥳", "🤖", "👽", "💀", "🌈", "🍕"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Spacer()
+                        Text(model.riderEmoji).font(.system(size: 64))
+                        Spacer()
+                    }
+                }
+                Section("Name") {
+                    TextField("Rider name", text: $name)
+                        .onSubmit { model.rename(name) }
+                }
+                Section("Picture") {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 8), spacing: 10) {
+                        ForEach(Self.emojis, id: \.self) { e in
+                            Button { model.setEmoji(e) } label: {
+                                Text(e).font(.title2)
+                                    .frame(width: 36, height: 36)
+                                    .background(model.riderEmoji == e ? Theme.violet.opacity(0.35) : .clear,
+                                                in: Circle())
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    TextField("Or type any emoji", text: $custom)
+                        .onChange(of: custom) { _, v in
+                            if let c = v.last, c.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation || $0.properties.isEmoji && $0.value > 0x238C }) {
+                                model.setEmoji(String(c))
+                            }
+                            if !v.isEmpty { custom = "" }
+                        }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("Profile")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { model.rename(name); dismiss() }
+                }
+            }
+            .onAppear { name = model.riderName }
+        }
+        .tint(Theme.violet)
+        .preferredColorScheme(.dark)
     }
 }

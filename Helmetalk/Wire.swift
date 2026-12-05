@@ -17,6 +17,27 @@ struct PlaybackState: Codable, Equatable {
     var seq = 0
     var origin = ""
     var queue: [Song] = []
+    /// Recently played YouTube songs (links only), shared by both riders.
+    var recent: [Song] = []
+
+    init(track: String? = nil, title: String? = nil, position: Double = 0, anchor: Double = 0, playing: Bool = false,
+         seq: Int = 0, origin: String = "", queue: [Song] = [], recent: [Song] = []) {
+        self.track = track; self.title = title; self.position = position; self.anchor = anchor
+        self.playing = playing; self.seq = seq; self.origin = origin; self.queue = queue; self.recent = recent
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        track = try c.decodeIfPresent(String.self, forKey: .track)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        position = try c.decodeIfPresent(Double.self, forKey: .position) ?? 0
+        anchor = try c.decodeIfPresent(Double.self, forKey: .anchor) ?? 0
+        playing = try c.decodeIfPresent(Bool.self, forKey: .playing) ?? false
+        seq = try c.decodeIfPresent(Int.self, forKey: .seq) ?? 0
+        origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? ""
+        queue = try c.decodeIfPresent([Song].self, forKey: .queue) ?? []
+        recent = try c.decodeIfPresent([Song].self, forKey: .recent) ?? []
+    }
 
     func position(at t: Double) -> Double { playing ? position + max(0, t - anchor) : position }
 
@@ -27,7 +48,7 @@ struct PlaybackState: Codable, Equatable {
 }
 
 enum Control: Codable {
-    case hello(id: String, name: String)
+    case hello(id: String, name: String, emoji: String?)
     case ping(t0: Double)
     case pong(t0: Double, t1: Double)
     case state(PlaybackState)

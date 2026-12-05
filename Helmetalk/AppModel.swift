@@ -24,7 +24,15 @@ final class AppModel {
         didSet { audio.musicVolume = Float(musicVolume); UserDefaults.standard.set(musicVolume, forKey: "musicVolume") }
     }
     private(set) var songs: [Song] = []
-    private(set) var state = PlaybackState()
+    private(set) var state = PlaybackState() {
+        didSet {
+            guard state.recent != oldValue.recent else { return }
+            if let data = try? JSONEncoder().encode(state.recent) { UserDefaults.standard.set(data, forKey: "recent") }
+            refreshSongs()
+        }
+    }
+    var riderEmoji = UserDefaults.standard.string(forKey: "riderEmoji") ?? "🏍️"
+    var peerEmoji: String?
     var position: Double = 0
     var duration: Double = 0
     var notice: String?
@@ -39,7 +47,6 @@ final class AppModel {
     let link = PeerLink()
     let audio = AudioEngine()
     @ObservationIgnored let youtube = YouTubePlayer()
-    @ObservationIgnored private var youtubeSongs: [Song] = []
     @ObservationIgnored private var peerID: String?
     @ObservationIgnored private var lastSeen: Double = 0
     @ObservationIgnored private var clockSamples: [(rtt: Double, offset: Double)] = []
@@ -68,8 +75,8 @@ final class AppModel {
     func start() {
         guard !started else { return }
         started = true
-        if let data = UserDefaults.standard.data(forKey: "youtubeSongs"),
-           let saved = try? JSONDecoder().decode([Song].self, from: data) { youtubeSongs = saved }
+        if let data = UserDefaults.standard.data(forKey: "recent") ?? UserDefaults.standard.data(forKey: "youtubeSongs"),
+           let saved = try? JSONDecoder().decode([Song].self, from: data) { state.recent = saved }
         refreshSongs()
 
         audio.voiceVolume = Float(voiceVolume)
@@ -123,10 +130,9 @@ final class AppModel {
         audio.stop()
         linkChanged(false, name: nil)
         peerName = nil
+        peerEmoji = nil
         // Fresh local state (keeps the queue); on the next start the other rider's state wins.
-        var s = PlaybackState()
-        s.queue = state.queue
-        state = s
+        state = PlaybackState(queue: state.queue, recent: state.recent)
         position = 0
         duration = 0
         notice = nil
@@ -149,16 +155,23 @@ final class AppModel {
         if active { link.start(name: n) }
     }
 
+    func setEmoji(_ e: String) {
+        guard let first = e.trimmingCharacters(in: .whitespacesAndNewlines).first else { return }
+        riderEmoji = String(first)
+        UserDefaults.standard.set(riderEmoji, forKey: "riderEmoji")
+        sendHello()
+    }
+
+    private func sendHello() {
+        guard connected else { return }
+        link.send(Wire.encode(.hello(id: link.myID, name: riderName, emoji: riderEmoji)), reliable: true)
+    }
+
     // MARK: Song list
 
     private func refreshSongs() {
         let local = Library.tracks().map { Song(id: $0, title: ($0 as NSString).deletingPathExtension) }
-        songs = youtubeSongs + local
-    }
-
-    private func saveYouTubeSongs() {
-        if let data = try? JSONEncoder().encode(youtubeSongs) { UserDefaults.standard.set(data, forKey: "youtubeSongs") }
-        refreshSongs()
+        songs = state.recent + local
     }
 
     /// Adds a YouTube / YouTube Music link. Returns false if it isn't a video link.
@@ -173,14 +186,12 @@ final class AppModel {
     }
 
     private func addYouTubeSong(id: String, title: String?) async {
-        if !youtubeSongs.contains(where: { $0.id == id }) {
-            youtubeSongs.insert(Song(id: id, title: title ?? "YouTube song"), at: 0)
-            saveYouTubeSongs()
+        remember(Song(id: id, title: title ?? "YouTube song"))
+        guard title == nil, let vid = Song.videoID(id), let fetched = await YouTubeLink.title(for: vid) else { return }
+        updateShared { s in
+            guard let i = s.recent.firstIndex(where: { $0.id == id }) else { return }
+            s.recent[i].title = fetched
         }
-        guard title == nil, let vid = Song.videoID(id), let fetched = await YouTubeLink.title(for: vid),
-              let i = youtubeSongs.firstIndex(where: { $0.id == id }) else { return }
-        youtubeSongs[i].title = fetched
-        saveYouTubeSongs()
     }
 
     func importFiles(_ urls: [URL]) {
@@ -190,8 +201,7 @@ final class AppModel {
 
     func remove(_ song: Song) {
         if song.videoID != nil {
-            youtubeSongs.removeAll { $0.id == song.id }
-            saveYouTubeSongs()
+            updateShared { $0.recent.removeAll { $0.id == song.id } }   // removed for both riders
         } else {
             Library.remove(song.id)
             refreshSongs()
@@ -250,22 +260,25 @@ final class AppModel {
     func play(_ id: String) { commit(track: id, position: 0, playing: true) }
 
     func playNow(_ song: Song) {
-        remember(song)
         commit(track: song.id, title: song.title, position: 0, playing: true,
                queue: state.queue.filter { $0.id != song.id })
     }
 
     func playNext(_ song: Song) {
-        remember(song)
         guard state.track != nil else { playNow(song); return }
-        updateQueue([song] + state.queue.filter { $0.id != song.id })
+        updateShared { s in
+            s.queue = [song] + s.queue.filter { $0.id != song.id }
+            s.recent = Self.adding(song, to: s.recent)
+        }
     }
 
     func addToQueue(_ song: Song) {
-        remember(song)
         guard state.track != nil else { playNow(song); return }
         guard !state.queue.contains(where: { $0.id == song.id }) else { return }
-        updateQueue(state.queue + [song])
+        updateShared { s in
+            s.queue.append(song)
+            s.recent = Self.adding(song, to: s.recent)
+        }
     }
 
     func removeFromQueue(at offsets: IndexSet) {
@@ -281,20 +294,29 @@ final class AppModel {
     }
 
     /// Changes only the queue: playback carries on untouched on both phones.
-    private func updateQueue(_ q: [Song]) {
+    private func updateQueue(_ q: [Song]) { updateShared { $0.queue = q } }
+
+    /// Changes the shared lists (queue, recent songs) on both phones; playback is untouched.
+    private func updateShared(_ change: (inout PlaybackState) -> Void) {
         var s = state
-        s.queue = q
+        change(&s)
+        guard s != state else { return }
         s.seq += 1
         s.origin = link.myID
         apply(s)
         sendState()
     }
 
-    /// Searched songs join the song list so they can be found again.
+    /// Played and queued YouTube songs join the shared recent list (links only).
     private func remember(_ song: Song) {
-        guard song.videoID != nil, !youtubeSongs.contains(where: { $0.id == song.id }) else { return }
-        youtubeSongs.insert(song, at: 0)
-        saveYouTubeSongs()
+        guard song.videoID != nil, !state.recent.contains(where: { $0.id == song.id }) else { return }
+        updateShared { $0.recent = Self.adding(song, to: $0.recent) }
+    }
+
+    /// New songs go on top; songs already listed keep their place so next/previous walk the list.
+    private static func adding(_ song: Song, to list: [Song]) -> [Song] {
+        guard song.videoID != nil, !list.contains(where: { $0.id == song.id }) else { return list }
+        return Array(([song] + list).prefix(50))
     }
 
     private func step(_ delta: Int) {
@@ -308,8 +330,10 @@ final class AppModel {
         // Start a little in the future so the other phone receives it in time.
         let lead = playing ? (connected ? 0.4 : 0.05) : 0
         let title = title ?? track.flatMap { t in songs.first { $0.id == t }?.title }
+        let recent = track.map { Self.adding(Song(id: $0, title: title ?? "YouTube song"), to: state.recent) } ?? state.recent
         let s = PlaybackState(track: track, title: title, position: position, anchor: Clock.now() + lead,
-                              playing: playing, seq: state.seq + 1, origin: link.myID, queue: queue ?? state.queue)
+                              playing: playing, seq: state.seq + 1, origin: link.myID, queue: queue ?? state.queue,
+                              recent: recent)
         apply(s)
         sendState()
     }
@@ -336,12 +360,6 @@ final class AppModel {
         if let vid = Song.videoID(track) {
             audio.stopMusic()
             applyYouTube(vid, s)
-            if !songs.contains(where: { $0.id == track }) {
-                Task { await addYouTubeSong(id: track, title: s.title) }
-            }
-            for song in s.queue where song.videoID != nil && !songs.contains(where: { $0.id == song.id }) {
-                remember(song)
-            }
             return
         }
         youtube.pause()
@@ -376,14 +394,25 @@ final class AppModel {
         }
     }
 
-    private func startYouTube(_ vid: String) {
+    private func startYouTube(_ vid: String, reload: Bool = false) {
         let target = state.position(at: Clock.now() + seekLead)
-        if youtube.videoID != vid {
+        if reload || youtube.videoID != vid {
             youtube.load(vid, at: target, play: true)
         } else {
             // Already at the right place (e.g. resuming after a pause here): just play, no reload.
             if let t = playerTime(), abs(t - target) < 1.0 {} else { youtube.seek(target) }
             youtube.play()
+        }
+        // If the player hasn't started 4 s after a play/resume, load the song afresh, once.
+        guard !reload else { return }
+        let seq = state.seq
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.state.seq == seq, self.state.playing, self.isForeground,
+                      !self.ytPlaying, self.youtube.videoID == vid else { return }
+                print("[HT] player didn't start, reloading")
+                self.startYouTube(vid, reload: true)
+            }
         }
     }
 
@@ -484,7 +513,7 @@ final class AppModel {
         if up {
             peerName = name
             lastSeen = Clock.now()
-            link.send(Wire.encode(.hello(id: link.myID, name: riderName)), reliable: true)
+            sendHello()
             for i in 0..<5 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1 * Double(i)) { [weak self] in
                     MainActor.assumeIsolated { self?.ping() }
@@ -521,9 +550,10 @@ final class AppModel {
     private func handle(_ c: Control) {
         lastSeen = Clock.now()
         switch c {
-        case .hello(let id, let name):
+        case .hello(let id, let name, let emoji):
             peerID = id
             peerName = name
+            peerEmoji = emoji
         case .state(let s):
             receivedState(s)
         case .needTrack(let name):
@@ -569,7 +599,7 @@ final class AppModel {
         if isYouTube {
             // Read the player's time for the progress bar and for the next play/pause/jump.
             // This never moves the player.
-            guard isForeground else { return }
+            guard isForeground, ytPlaying else { return }
             let track = state.track
             youtube.currentTime { [weak self] t, at in
                 MainActor.assumeIsolated {

@@ -88,6 +88,7 @@ final class AudioEngine: @unchecked Sendable {
                            options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers])
         try? s.setPreferredIOBufferDuration(0.005)   // ~5 ms audio cycles: lowest practical latency
         try? s.setActive(true)
+        if s.isInputGainSettable { try? s.setInputGain(1) }   // mic boost: hardware gain at max
         #endif
     }
 
@@ -392,6 +393,9 @@ private final class MicPacketizer {
         out.reserveCapacity(frame * 4)
     }
 
+    /// Mic boost at max: ×4 (+12 dB), soft-limited so loud speech doesn't crackle.
+    static let micBoost: Float = 4
+
     func process(_ p: UnsafePointer<Float>, count n: Int, emit: (UInt32, [UInt8]) -> Void) {
         guard n > 0 else { return }
         if scratch.count < n { scratch = [Float](repeating: 0, count: n) }
@@ -409,7 +413,7 @@ private final class MicPacketizer {
             pos += step
             if out.count >= frame {
                 var bytes = [UInt8](repeating: 0, count: frame)
-                for k in 0..<frame { bytes[k] = MuLaw.encode(out[k]) }
+                for k in 0..<frame { bytes[k] = MuLaw.encode(tanhf(out[k] * Self.micBoost)) }
                 out.removeFirst(frame)
                 emit(seq, bytes)
                 seq &+= 1
