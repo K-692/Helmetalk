@@ -35,6 +35,7 @@ final class AudioEngine: @unchecked Sendable {
     private var sessionObserversInstalled = false
     private var lastBuild: Double = 0
     private var voiceProcessingOn = false
+    private var volumeObservation: NSKeyValueObservation?
     private var tapFormat: (rate: Double, channels: AVAudioChannelCount) = (0, 0)
 
     // Voice receive state (only touched on voiceQueue).
@@ -142,6 +143,15 @@ final class AudioEngine: @unchecked Sendable {
         let vp = wantsVoiceProcessing()
         try? input.setVoiceProcessingEnabled(vp)
         voiceProcessingOn = vp
+        #if os(iOS)
+        let route = AVAudioSession.sharedInstance().currentRoute
+        print("[HT] build vp=\(vp) out=\(route.outputs.map(\.portType.rawValue)) in=\(route.inputs.map(\.portType.rawValue)) category=\(AVAudioSession.sharedInstance().category.rawValue)")
+        if volumeObservation == nil {
+            volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) { s, _ in
+                print("[HT] phone volume=\(s.outputVolume)")
+            }
+        }
+        #endif
         if vp, #available(iOS 17, macOS 14, *) {
             input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
         }

@@ -349,6 +349,7 @@ final class AppModel {
     private func reapplyLocal() { if !isYouTube { apply(state, force: true) } }
 
     private func youtubeEvent(_ e: YouTubePlayer.Event) {
+        print("[HT] youtube \(e)")
         guard isYouTube else { return }
         switch e {
         case .buffering:

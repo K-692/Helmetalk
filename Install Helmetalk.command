@@ -9,6 +9,7 @@
 #   ./Install\ Helmetalk.command --auto-on  also renew automatically (checks daily)
 #   ./Install\ Helmetalk.command --auto-off stop automatic renewal
 #   ./Install\ Helmetalk.command --status   show devices and expiry
+#   ONLY_DEVICE=Sanghita ./Install\ Helmetalk.command   install on matching phones only
 #   ./Install\ Helmetalk.command --youtube-key   set the YouTube API key used for song search
 
 set -uo pipefail
@@ -181,6 +182,8 @@ fi
 
 READY=(); while IFS=$'\t' read -r ident udid name dev reach; do
     [[ -z "$ident" ]] && continue
+    # ONLY_DEVICE="part of a name" limits the install to matching phones.
+    [[ -n "${ONLY_DEVICE:-}" && "$name" != *"$ONLY_DEVICE"* ]] && continue
     if [[ "$reach" != yes ]]; then warn "$name isn't reachable (plug it in or join the same Wi-Fi)."; continue; fi
     [[ "$dev" == "disabled" ]] && warn "$name: turn on Settings › Privacy & Security › Developer Mode, then restart it."
     READY+=("$ident|$udid|$name")
