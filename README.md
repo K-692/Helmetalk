@@ -7,7 +7,7 @@ Double-click **`Install Helmetalk.command`**. It builds the app and installs it 
 
 First time only:
 1. Xcode must be installed. The script finishes its setup and asks for your Mac password once.
-2. Sign in to Xcode › Settings › Accounts with an Apple ID. A free one works. The script opens Xcode and waits.
+2. Sign in to Xcode › Settings › Accounts with an Apple ID. A free one works. Then select the team and choose **Manage Certificates… › + › Apple Development**. The script opens Xcode and waits.
 3. On each iPhone: plug it in, unlock it, tap **Trust**, and turn on **Settings › Privacy & Security › Developer Mode**. After the first install, trust the developer in **Settings › General › VPN & Device Management**.
 4. Optional: in Xcode › Window › Devices and Simulators, tick **Connect via network** so later installs work over Wi-Fi.
 

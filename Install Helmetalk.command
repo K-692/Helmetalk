@@ -117,8 +117,9 @@ if [[ -z "$TEAM_ID" ]]; then
     $AUTO && die "No Apple ID in Xcode. Run 'Install Helmetalk.command' once by hand."
     warn "Xcode has no Apple ID yet."
     say  "In Xcode: Settings › Accounts › + › Apple ID, and sign in. A free Apple ID works."
+    say  "Then select your (Personal) Team › Manage Certificates… › + › Apple Development › Done."
     open -a "$XCODE_APP"
-    read -r -p "Press Return once you've signed in… " _ || true
+    read -r -p "Press Return once you've done both… " _ || true
     TEAM_ID="$(find_team)"; [[ -z "$TEAM_ID" ]] && TEAM_ID="$(find_team_from_cert)"
     [[ -z "$TEAM_ID" ]] && read -r -p "Team ID (10 characters, shown in Settings › Accounts): " TEAM_ID
     [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || die "That isn't a valid Team ID."
