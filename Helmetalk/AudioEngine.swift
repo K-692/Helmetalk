@@ -33,6 +33,8 @@ final class AudioEngine: @unchecked Sendable {
     private var configObserver: NSObjectProtocol?
     private var rebuildWork: DispatchWorkItem?
     private var sessionObserversInstalled = false
+    private var lastBuild: Double = 0
+    private var tapFormat: (rate: Double, channels: AVAudioChannelCount) = (0, 0)
 
     // Voice receive state (only touched on voiceQueue).
     private let voiceQueue = DispatchQueue(label: "helmetalk.voice")
@@ -52,7 +54,7 @@ final class AudioEngine: @unchecked Sendable {
     }
 
     func restartIfNeeded() {
-        if engine?.isRunning != true { configureSession(); build() }
+        if engine?.isRunning != true { recover() }
     }
 
     private func configureSession() {
@@ -72,12 +74,30 @@ final class AudioEngine: @unchecked Sendable {
         let nc = NotificationCenter.default
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.scheduleRebuild() }
+            if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.recover() }
         }
         nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleRebuild()
         }
         #endif
+    }
+
+    /// Called on engine configuration changes and after interruptions.
+    /// Restarting is cheap and doesn't disturb other audio (like YouTube); a full
+    /// rebuild only happens when the mic format really changed (e.g. a headset was connected).
+    private func recover() {
+        guard let e = engine else { scheduleRebuild(); return }
+        let f = e.inputNode.outputFormat(forBus: 0)
+        let sameInput = f.sampleRate == tapFormat.rate && f.channelCount == tapFormat.channels
+        if sameInput {
+            if !e.isRunning {
+                configureSession()
+                if (try? e.start()) != nil { voicePlayer?.play(); isRunning = true; onRebuilt?() }
+                else { scheduleRebuild() }
+            }
+            return
+        }
+        scheduleRebuild()
     }
 
     private func scheduleRebuild() {
@@ -87,7 +107,9 @@ final class AudioEngine: @unchecked Sendable {
             self?.build()
         }
         rebuildWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        // Never rebuild more than once every 3 s, so a noisy route can't cause a restart loop.
+        let wait = max(0.4, 3 - (Clock.now() - lastBuild))
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     private func teardown() {
@@ -140,8 +162,9 @@ final class AudioEngine: @unchecked Sendable {
 
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: e, queue: .main) { [weak self] _ in
-            self?.scheduleRebuild()
+            self?.recover()
         }
+        lastBuild = Clock.now()
         onRebuilt?()
     }
 
@@ -149,6 +172,7 @@ final class AudioEngine: @unchecked Sendable {
 
     private func installMicTap(on input: AVAudioInputNode) {
         let inFormat = input.outputFormat(forBus: 0)
+        tapFormat = (inFormat.sampleRate, inFormat.channelCount)
         guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
               let converter = AVAudioConverter(from: inFormat, to: voiceFormat) else { return }
         let outFormat = voiceFormat

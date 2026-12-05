@@ -125,6 +125,7 @@ enum YouTubeSearch {
 final class YouTubePlayer: NSObject, WKScriptMessageHandler {
     enum Event {
         case playing(duration: Double)
+        case buffering
         case paused
         case ended
         case error(Int)
@@ -187,6 +188,7 @@ final class YouTubePlayer: NSObject, WKScriptMessageHandler {
             switch body["s"] as? Int {
             case 1: onEvent?(.playing(duration: body["d"] as? Double ?? 0))
             case 2: onEvent?(.paused)
+            case 3: onEvent?(.buffering)
             case 0: onEvent?(.ended)
             default: break
             }

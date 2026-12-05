@@ -1,4 +1,5 @@
 import SwiftUI
+import MediaPlayer
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -164,9 +165,11 @@ struct ContentView: View {
         return VStack(spacing: 14) {
             slider("Rider volume", icon: "person.wave.2.fill", value: $model.voiceVolume)
             if model.isYouTube {
-                Label("YouTube volume: use the phone's volume buttons", systemImage: "speaker.wave.2")
-                    .font(.footnote).foregroundStyle(Theme.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                // iOS doesn't let apps set YouTube's own volume, so this is the phone's media volume.
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Music volume", systemImage: "music.note").font(.subheadline).foregroundStyle(Theme.secondary)
+                    SystemVolumeSlider().frame(height: 34)
+                }
             } else {
                 slider("Music volume", icon: "music.note", value: $model.musicVolume)
             }
@@ -396,6 +399,16 @@ private struct SongRow<Actions: View>: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
     }
+}
+
+/// The system volume slider (the only supported way to change media volume from an app).
+private struct SystemVolumeSlider: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.tintColor = UIColor(Theme.violet)
+        return view
+    }
+    func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
 private struct ProgressBar: View {
