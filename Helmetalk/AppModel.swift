@@ -12,6 +12,8 @@ final class AppModel {
     var riderName = UserDefaults.standard.string(forKey: "riderName") ?? "Rider"
     var peerName: String?
     var connected = false
+    /// Start/Stop: when false, nothing runs (no mic, no network, no music).
+    private(set) var active = false
     var online = false
     var micDenied = false
     var muted = false { didSet { audio.micMuted = muted } }
@@ -83,24 +85,55 @@ final class AppModel {
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.receivedTrack(name, ok: ok) } }
         }
 
+        if UserDefaults.standard.bool(forKey: "rideActive") { startRide() }
+    }
+
+    /// Start: microphone, voice, connection to the other rider and music sync all begin.
+    func startRide() {
+        guard !active else { return }
+        active = true
+        UserDefaults.standard.set(true, forKey: "rideActive")
         AVAudioApplication.requestRecordPermission { granted in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.micDenied = !granted
-                    self.audio.start()
+                    if self.active { self.audio.start() }
                 }
             }
         }
         link.start(name: riderName)
-
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    /// Stop: closes everything. Mic off, music off, disconnected, nothing running in the background.
+    func stopRide() {
+        guard active else { return }
+        active = false
+        UserDefaults.standard.set(false, forKey: "rideActive")
+        timer?.invalidate()
+        timer = nil
+        youtube.pause()
+        link.stop()
+        audio.stop()
+        linkChanged(false, name: nil)
+        peerName = nil
+        // Fresh local state (keeps the queue); on the next start the other rider's state wins.
+        var s = PlaybackState()
+        s.queue = state.queue
+        state = s
+        position = 0
+        duration = 0
+        notice = nil
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     func becameActive() {
         refreshSongs()
-        if started {
+        if active {
             audio.restartIfNeeded()
             if isYouTube { apply(state, force: true) }   // iOS pauses web video in the background
         }
@@ -111,7 +144,7 @@ final class AppModel {
         guard !n.isEmpty, n != riderName else { return }
         riderName = n
         UserDefaults.standard.set(n, forKey: "riderName")
-        link.start(name: n)
+        if active { link.start(name: n) }
     }
 
     // MARK: Song list

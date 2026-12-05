@@ -49,14 +49,28 @@ final class AudioEngine: @unchecked Sendable {
 
     // MARK: Lifecycle (main thread)
 
+    private var enabled = false
+
     func start() {
+        enabled = true
         configureSession()
         installSessionObservers()
         build()
     }
 
     func restartIfNeeded() {
-        if engine?.isRunning != true { recover() }
+        if enabled, engine?.isRunning != true { recover() }
+    }
+
+    /// Releases the mic and the audio session so the phone is back to normal.
+    func stop() {
+        enabled = false
+        rebuildWork?.cancel()
+        teardown()
+        voiceQueue.sync { resetVoiceLocked(target: nil) }
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     private func configureSession() {
@@ -91,6 +105,7 @@ final class AudioEngine: @unchecked Sendable {
     /// Restarting is cheap and doesn't disturb other audio (like YouTube); a full
     /// rebuild only happens when the mic format really changed (e.g. a headset was connected).
     private func recover() {
+        guard enabled else { return }
         guard let e = engine else { scheduleRebuild(); return }
         if wantsVoiceProcessing() != voiceProcessingOn { scheduleRebuild(); return }
         let f = e.inputNode.outputFormat(forBus: 0)
@@ -109,6 +124,7 @@ final class AudioEngine: @unchecked Sendable {
     private func scheduleRebuild() {
         rebuildWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
+            guard self?.enabled == true else { return }
             self?.configureSession()
             self?.build()
         }

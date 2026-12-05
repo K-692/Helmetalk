@@ -43,6 +43,13 @@ final class PeerLink: NSObject, @unchecked Sendable {
         }
     }
 
+    func stop() {
+        queue.async { [self] in
+            stopAll()
+            peerID = nil
+        }
+    }
+
     func send(_ data: Data?, reliable: Bool) {
         guard let data, let s = session, !s.connectedPeers.isEmpty else { return }
         try? s.send(data, toPeers: s.connectedPeers, with: reliable ? .reliable : .unreliable)

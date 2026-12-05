@@ -24,6 +24,7 @@ struct ContentView: View {
     @State private var showSongs = false
     @State private var renaming = false
     @State private var newName = ""
+    @State private var confirmStop = false
 
     var body: some View {
         @Bindable var model = model
@@ -32,9 +33,11 @@ struct ContentView: View {
             VStack(spacing: 16) {
                 header
                 nowPlaying
+                    .disabled(!model.active).opacity(model.active ? 1 : 0.45)
                 Spacer(minLength: 0)
                 volumes
-                muteButton
+                    .disabled(!model.active).opacity(model.active ? 1 : 0.45)
+                if model.active { muteButton } else { startButton }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -48,11 +51,11 @@ struct ContentView: View {
             Button("Save") { model.rename(newName) }
             Button("Cancel", role: .cancel) {}
         }
-        .onAppear {
-            model.start()
-            #if canImport(UIKit)
-            UIApplication.shared.isIdleTimerDisabled = true
-            #endif
+        .onAppear { model.start() }
+        .confirmationDialog("Stop Helmetalk?", isPresented: $confirmStop, titleVisibility: .visible) {
+            Button("Stop", role: .destructive) { model.stopRide() }
+        } message: {
+            Text("Voice, music and the connection to your rider will end.")
         }
         .onChange(of: phase) { _, p in if p == .active { model.becameActive() } }
     }
@@ -75,6 +78,16 @@ struct ContentView: View {
                 }
             }
             Spacer()
+            if model.active {
+                Button { confirmStop = true } label: {
+                    Label("Stop", systemImage: "power")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Theme.muted.opacity(0.25), in: Capsule())
+                        .foregroundStyle(Theme.muted)
+                }
+                .accessibilityLabel("Stop Helmetalk")
+            }
             Button {
                 newName = model.riderName
                 renaming = true
@@ -86,6 +99,7 @@ struct ContentView: View {
     }
 
     private var statusText: String {
+        if !model.active { return "Stopped" }
         if model.online { return "Riding with \(model.peerName ?? "rider") · Online" }
         if model.connected { return "Connecting…" }
         return "Looking for a rider…"
@@ -183,6 +197,25 @@ struct ContentView: View {
             Label(title, systemImage: icon).font(.subheadline).foregroundStyle(Theme.secondary)
             Slider(value: value, in: 0...1)
         }
+    }
+
+    private var startButton: some View {
+        Button { model.startRide() } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "power").font(.system(size: 30, weight: .bold))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Start").font(.title3.bold())
+                    Text("Turns on voice, connection and music").font(.footnote).opacity(0.85)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 22)
+            .frame(maxWidth: .infinity, minHeight: 80)
+            .foregroundStyle(.white)
+            .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 22))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Start Helmetalk")
     }
 
     private var muteButton: some View {
