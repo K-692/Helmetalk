@@ -1,0 +1,219 @@
+#!/bin/bash
+# Helmetalk one-click installer.
+#
+# Double-click this file in Finder. It builds Helmetalk and installs it on every
+# iPhone paired with this Mac (USB, or Wi-Fi once paired). With a free Apple ID the
+# app stops opening 7 days after it was signed; run this again to renew it.
+#
+#   ./Install\ Helmetalk.command            build + install now
+#   ./Install\ Helmetalk.command --auto-on  also renew automatically (checks daily)
+#   ./Install\ Helmetalk.command --auto-off stop automatic renewal
+#   ./Install\ Helmetalk.command --status   show devices and expiry
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+STATE="$HOME/Library/Application Support/Helmetalk-Installer"
+CONFIG="$STATE/config"
+LOG="$STATE/install.log"
+AGENT_ID="com.helmetalk.installer"
+AGENT="$HOME/Library/LaunchAgents/$AGENT_ID.plist"
+BUILD="$ROOT/build"
+APP="$BUILD/Build/Products/Release-iphoneos/Helmetalk.app"
+RENEW_DAYS=2          # automatic mode renews when fewer days than this remain
+MODE="${1:-install}"
+
+mkdir -p "$STATE"
+AUTO=false; [[ "$MODE" == "--auto" ]] && AUTO=true
+
+say()  { printf '\033[1;35m▸\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m✓\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m!\033[0m %s\n' "$*"; }
+notify() { osascript -e "display notification \"$1\" with title \"Helmetalk\"" >/dev/null 2>&1 || true; }
+die() {
+    printf '\033[1;31m✗\033[0m %s\n' "$*"
+    $AUTO && notify "$*"
+    $AUTO || { echo; read -r -p "Press Return to close." _ || true; }
+    exit 1
+}
+finish() { $AUTO || { echo; read -r -p "Press Return to close." _ || true; }; exit "${1:-0}"; }
+
+# ── Automatic renewal on/off ────────────────────────────────────────────────
+if [[ "$MODE" == "--auto-on" ]]; then
+    cat > "$AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$AGENT_ID</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$ROOT/Install Helmetalk.command</string><string>--auto</string></array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>20</integer><key>Minute</key><integer>0</integer></dict>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+EOF
+    launchctl bootout "gui/$(id -u)/$AGENT_ID" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/$(id -u)" "$AGENT" && ok "Automatic renewal is on: checked every day at 20:00, renewed when under $RENEW_DAYS days remain."
+    say "Phones must be reachable then: plugged in, or on the same Wi-Fi with 'Connect via network' enabled."
+    MODE=install
+elif [[ "$MODE" == "--auto-off" ]]; then
+    launchctl bootout "gui/$(id -u)/$AGENT_ID" >/dev/null 2>&1 || true
+    rm -f "$AGENT"
+    ok "Automatic renewal is off."
+    finish 0
+fi
+
+$AUTO && echo "── $(date) ──"
+
+# ── Xcode ───────────────────────────────────────────────────────────────────
+XCODE_APP="${XCODE_APP:-}"
+if [[ -z "$XCODE_APP" ]]; then
+    for c in /Applications/Xcode.app /Applications/Xcode-beta.app; do [[ -d "$c" ]] && XCODE_APP="$c" && break; done
+    [[ -z "$XCODE_APP" ]] && XCODE_APP="$(mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'" 2>/dev/null | head -1)"
+fi
+if [[ -z "$XCODE_APP" || ! -d "$XCODE_APP" ]]; then
+    $AUTO || open "macappstores://apps.apple.com/app/xcode/id497799835"
+    die "Xcode is not installed. Install it from the App Store, open it once, then run this again."
+fi
+export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+XB="$DEVELOPER_DIR/usr/bin/xcodebuild"
+
+if ! "$XB" -checkFirstLaunchStatus >/dev/null 2>&1 || ! "$XB" -version >/dev/null 2>&1; then
+    $AUTO && die "Xcode needs its one-time setup. Double-click 'Install Helmetalk.command' once."
+    say "Finishing Xcode's one-time setup. This accepts the Xcode licence and asks for your Mac password."
+    sudo "$XB" -license accept && sudo "$XB" -runFirstLaunch || die "Xcode setup failed."
+fi
+if ! "$XB" -showsdks 2>/dev/null | grep -q iphoneos; then
+    say "Downloading the iOS platform for Xcode (one time)…"
+    "$XB" -downloadPlatform iOS || die "Couldn't download the iOS platform. Open Xcode › Settings › Components."
+fi
+
+# ── Team and bundle id ──────────────────────────────────────────────────────
+TEAM_ID=""; BUNDLE_ID=""
+[[ -f "$CONFIG" ]] && source "$CONFIG"
+
+find_team() {
+    # 1) Teams Xcode knows from Settings › Accounts (personal/free team preferred)
+    defaults export com.apple.dt.Xcode - 2>/dev/null | /usr/bin/python3 -c '
+import plistlib, sys
+try: d = plistlib.loads(sys.stdin.buffer.read())
+except Exception: sys.exit()
+teams = []
+for key in ("IDEProvisioningTeamByIdentifier", "IDEProvisioningTeams"):
+    for v in (d.get(key) or {}).values():
+        teams += v if isinstance(v, list) else [v]
+teams = [t for t in teams if isinstance(t, dict) and t.get("teamID")]
+teams.sort(key=lambda t: not t.get("isFreeProvisioningTeam", False))
+print(teams[0]["teamID"] if teams else "")'
+}
+find_team_from_cert() {
+    security find-certificate -a -c "Apple Development" -p 2>/dev/null \
+        | openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' | head -1
+}
+
+[[ -z "$TEAM_ID" ]] && TEAM_ID="$(find_team)"
+[[ -z "$TEAM_ID" ]] && TEAM_ID="$(find_team_from_cert)"
+if [[ -z "$TEAM_ID" ]]; then
+    $AUTO && die "No Apple ID in Xcode. Run 'Install Helmetalk.command' once by hand."
+    warn "Xcode has no Apple ID yet."
+    say  "In Xcode: Settings › Accounts › + › Apple ID, and sign in. A free Apple ID works."
+    open -a "$XCODE_APP"
+    read -r -p "Press Return once you've signed in… " _ || true
+    TEAM_ID="$(find_team)"; [[ -z "$TEAM_ID" ]] && TEAM_ID="$(find_team_from_cert)"
+    [[ -z "$TEAM_ID" ]] && read -r -p "Team ID (10 characters, shown in Settings › Accounts): " TEAM_ID
+    [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || die "That isn't a valid Team ID."
+fi
+# Free accounts need a bundle id unique to the team.
+[[ -z "$BUNDLE_ID" ]] && BUNDLE_ID="com.helmetalk.$(echo "$TEAM_ID" | tr 'A-Z' 'a-z')"
+printf 'TEAM_ID=%q\nBUNDLE_ID=%q\n' "$TEAM_ID" "$BUNDLE_ID" > "$CONFIG"
+
+# ── Devices ─────────────────────────────────────────────────────────────────
+JSON="$(mktemp -t helmetalk)"; trap 'rm -f "$JSON"' EXIT
+xcrun devicectl list devices --json-output "$JSON" >/dev/null 2>&1 || die "Couldn't list devices (devicectl failed)."
+# Lines: identifier<TAB>udid<TAB>name<TAB>developerMode<TAB>reachable
+DEVICES="$(/usr/bin/python3 - "$JSON" <<'PY'
+import json, sys
+for d in json.load(open(sys.argv[1])).get("result", {}).get("devices", []):
+    hw, cp, dp = d.get("hardwareProperties", {}), d.get("connectionProperties", {}), d.get("deviceProperties", {})
+    if hw.get("platform") != "iOS" or hw.get("reality") == "virtual": continue
+    reachable = cp.get("pairingState") == "paired" and cp.get("tunnelState") != "unavailable"
+    print("\t".join([d.get("identifier", ""), hw.get("udid", ""), dp.get("name", "iPhone"),
+                     str(dp.get("developerModeStatus", "unknown")), "yes" if reachable else "no"]))
+PY
+)"
+
+expiry_days() {  # days left on the profile inside a built app; empty if unknown
+    [[ -f "$1/embedded.mobileprovision" ]] || return
+    local exp; exp="$(security cms -D -i "$1/embedded.mobileprovision" 2>/dev/null | plutil -extract ExpirationDate raw -o - - 2>/dev/null)"
+    [[ -z "$exp" ]] && return
+    /usr/bin/python3 -c "import datetime as d,sys; e=d.datetime.fromisoformat(sys.argv[1].replace('Z','+00:00')); print(round((e-d.datetime.now(d.timezone.utc)).total_seconds()/86400,1))" "$exp"
+}
+
+if [[ "$MODE" == "--status" ]]; then
+    say "Team $TEAM_ID, bundle id $BUNDLE_ID"
+    left="$(expiry_days "$APP")"; [[ -n "$left" ]] && say "Last build expires in $left days."
+    [[ -z "$DEVICES" ]] && warn "No iPhones paired with this Mac."
+    while IFS=$'\t' read -r _ _ name dev reach; do
+        [[ -n "$name" ]] && echo "   • $name  (reachable: $reach, developer mode: $dev)"
+    done <<< "$DEVICES"
+    launchctl print "gui/$(id -u)/$AGENT_ID" >/dev/null 2>&1 && say "Automatic renewal: on" || say "Automatic renewal: off"
+    finish 0
+fi
+
+if $AUTO; then
+    left="$(expiry_days "$APP")"
+    if [[ -n "$left" ]] && /usr/bin/python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) >= $RENEW_DAYS else 1)" "$left"; then
+        echo "Still valid for $left days. Nothing to do."; exit 0
+    fi
+fi
+
+READY=(); while IFS=$'\t' read -r ident udid name dev reach; do
+    [[ -z "$ident" ]] && continue
+    if [[ "$reach" != yes ]]; then warn "$name isn't reachable (plug it in or join the same Wi-Fi)."; continue; fi
+    [[ "$dev" == "disabled" ]] && warn "$name: turn on Settings › Privacy & Security › Developer Mode, then restart it."
+    READY+=("$ident|$udid|$name")
+done <<< "$DEVICES"
+
+if [[ ${#READY[@]} -eq 0 ]]; then
+    die "No iPhone found. Plug one in with a cable, unlock it and tap 'Trust This Computer', then run this again."
+fi
+
+# ── Build (fresh profile each time so the 7 days restart) ──────────────────
+for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+    [[ -d "$dir" ]] || continue
+    for p in "$dir"/*.mobileprovision "$dir"/*.provisionprofile; do
+        [[ -f "$p" ]] || continue
+        security cms -D -i "$p" 2>/dev/null | grep -q "<string>$TEAM_ID.$BUNDLE_ID</string>" && rm -f "$p"
+    done
+done
+
+DEST_ARGS=(); for d in "${READY[@]}"; do IFS='|' read -r _ udid _ <<< "$d"; DEST_ARGS+=(-destination "id=$udid"); done
+
+say "Building Helmetalk for ${#READY[@]} device(s)…"
+if ! "$XB" -project "$ROOT/Helmetalk.xcodeproj" -scheme Helmetalk -configuration Release \
+        "${DEST_ARGS[@]}" -derivedDataPath "$BUILD" \
+        -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+        DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CODE_SIGN_STYLE=Automatic \
+        build > "$STATE/build.log" 2>&1; then
+    grep -E "error:" "$STATE/build.log" | sort -u | head -15
+    die "Build failed. Full log: $STATE/build.log"
+fi
+ok "Built."
+
+# ── Install ─────────────────────────────────────────────────────────────────
+FAILED=0; DONE=()
+for d in "${READY[@]}"; do
+    IFS='|' read -r ident _ name <<< "$d"
+    say "Installing on $name…"
+    if out="$(xcrun devicectl device install app --device "$ident" "$APP" 2>&1)"; then
+        ok "Installed on $name."; DONE+=("$name")
+    else
+        FAILED=1; warn "Couldn't install on $name:"; echo "$out" | grep -iE "error|fail|locked|developer" | head -4
+        echo "   Tips: unlock the phone; turn on Developer Mode; first time only, trust the developer in Settings › General › VPN & Device Management."
+    fi
+done
+
+left="$(expiry_days "$APP")"
+[[ -n "$left" ]] && say "This install keeps working for about $left days. Double-click this file again to renew."
+$AUTO && [[ ${#DONE[@]} -gt 0 ]] && notify "Renewed on ${DONE[*]}."
+finish $FAILED

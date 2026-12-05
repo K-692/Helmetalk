@@ -2,11 +2,20 @@
 
 Offline rider-to-rider intercom with synced music for two iPhones. No server and no internet: the phones talk directly over Wi-Fi/Bluetooth with MultipeerConnectivity.
 
-## Run it
-1. Open `Helmetalk.xcodeproj` in Xcode 16 or later.
-2. Target **Helmetalk** → Signing & Capabilities: pick your (free) team and change the bundle id `com.helmetalk.app` to something unique.
-3. Run on both iPhones (iOS 17+). Allow Local Network and Microphone access.
-4. Add songs with **Add songs**, or drop files into *Files → On My iPhone → Helmetalk*. If the other phone is missing a song, it's sent over automatically.
+## Install on iPhones (one click)
+Double-click **`Install Helmetalk.command`**. It builds the app and installs it on every iPhone paired with this Mac.
+
+First time only:
+1. Xcode must be installed. The script finishes its setup and asks for your Mac password once.
+2. Sign in to Xcode › Settings › Accounts with an Apple ID. A free one works. The script opens Xcode and waits.
+3. On each iPhone: plug it in, unlock it, tap **Trust**, and turn on **Settings › Privacy & Security › Developer Mode**. After the first install, trust the developer in **Settings › General › VPN & Device Management**.
+4. Optional: in Xcode › Window › Devices and Simulators, tick **Connect via network** so later installs work over Wi-Fi.
+
+With a free Apple ID the app stops opening 7 days after signing. Run the script again to renew; the app's data and songs are kept.
+- `./Install\ Helmetalk.command --auto-on`: renews automatically. It checks daily at 20:00 and renews when under 2 days remain, if the phones are reachable.
+- `--auto-off` turns that off. `--status` shows devices and days left.
+
+Free-account limits: up to 3 devices and 3 apps at a time.
 
 ## How it works
 | File | Role |
