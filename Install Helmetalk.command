@@ -184,9 +184,16 @@ for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME
     [[ -d "$dir" ]] || continue
     for p in "$dir"/*.mobileprovision "$dir"/*.provisionprofile; do
         [[ -f "$p" ]] || continue
-        security cms -D -i "$p" 2>/dev/null | grep -q "<string>$TEAM_ID.$BUNDLE_ID</string>" && rm -f "$p"
+        # Set aside (not deleted) so a failed build can put them back.
+        security cms -D -i "$p" 2>/dev/null | grep -q "<string>$TEAM_ID.$BUNDLE_ID</string>" \
+            && mkdir -p "$STATE/profiles-backup" && mv -f "$p" "$STATE/profiles-backup/" && echo "$dir" > "$STATE/profiles-backup/.from"
     done
 done
+restore_profiles() {
+    local from; from="$(cat "$STATE/profiles-backup/.from" 2>/dev/null)"
+    [[ -n "$from" ]] && mv -f "$STATE/profiles-backup/"*provision* "$from/" 2>/dev/null
+    rm -rf "$STATE/profiles-backup"
+}
 
 DEST_ARGS=(); for d in "${READY[@]}"; do IFS='|' read -r _ udid _ <<< "$d"; DEST_ARGS+=(-destination "id=$udid"); done
 
@@ -196,9 +203,15 @@ if ! "$XB" -project "$ROOT/Helmetalk.xcodeproj" -scheme Helmetalk -configuration
         -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
         DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CODE_SIGN_STYLE=Automatic \
         build > "$STATE/build.log" 2>&1; then
+    restore_profiles
+    if grep -qE "No Accounts|missing Xcode-Username|session has expired|sign in" "$STATE/build.log"; then
+        $AUTO || open -a "$XCODE_APP"
+        die "Xcode is signed out of your Apple ID. Open Xcode › Settings › Accounts, sign in again (remove and re-add the account if it shows an error), then run this again."
+    fi
     grep -E "error:" "$STATE/build.log" | sort -u | head -15
     die "Build failed. Full log: $STATE/build.log"
 fi
+rm -rf "$STATE/profiles-backup"
 ok "Built."
 
 # ── Install ─────────────────────────────────────────────────────────────────

@@ -10,6 +10,7 @@ enum Clock {
 /// track position (seconds) at that moment.
 struct PlaybackState: Codable, Equatable {
     var track: String?
+    var title: String?
     var position: Double = 0
     var anchor: Double = 0
     var playing = false

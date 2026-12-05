@@ -20,6 +20,10 @@ enum Library {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    static func remove(_ name: String) {
+        if let url = url(for: name) { try? FileManager.default.removeItem(at: url) }
+    }
+
     /// Copies a file into the library. `name` overrides the file name (used for received songs).
     @discardableResult
     static func add(_ source: URL, name: String? = nil) -> Bool {

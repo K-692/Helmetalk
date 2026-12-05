@@ -17,6 +17,13 @@ With a free Apple ID the app stops opening 7 days after signing. Run the script 
 
 Free-account limits: up to 3 devices and 3 apps at a time.
 
+## Songs
+Tap **Songs**, paste a YouTube Music (or YouTube) link and tap **Add song**. In YouTube Music, use Share › Copy link. Either rider can pick, play, pause or skip, and both phones stream the same song in sync, to within about 0.25 s. A song added on one phone also appears in the other phone's list.
+- It uses YouTube's official embedded player. The video stays visible while it plays, and playback stops if the app goes to the background (YouTube's rules).
+- Some official music videos can't be played in other apps. When that happens the app skips ahead; try another upload of the song (for example a "Topic" or lyric video).
+- iOS doesn't let apps set YouTube's volume, so use the phone's volume buttons. The rider-volume slider still sets the voice level.
+- For offline rides you can still add audio files (Songs › Add audio files). If the other phone doesn't have a file, it's sent over automatically.
+
 ## How it works
 | File | Role |
 |---|---|
@@ -24,6 +31,7 @@ Free-account limits: up to 3 devices and 3 apps at a time.
 | `AudioEngine.swift` | One `AVAudioEngine` with voice processing (echo cancellation). Mic → 16 kHz µ-law, 20 ms frames, sent unreliable. Received voice → ~80 ms jitter buffer, latency capped at 300 ms. Separate player nodes for voice and music (two sliders). Rebuilds itself after route changes or interruptions. |
 | `AppModel.swift` | Presence (ping every 2 s, offline after 6 s), clock offset from min-RTT pings, shared `PlaybackState` (last change wins), scheduled start, drift check every 5 s (re-sync if off by > 50 ms). |
 | `Wire.swift` | Packet format, playback state, µ-law codec. |
+| `YouTube.swift` | YouTube link parsing, titles via oEmbed, and the IFrame player in a WKWebView, driven from Swift. |
 | `Library.swift` | Songs are files in Documents; the track id is the file name. |
 
 ## Notes
