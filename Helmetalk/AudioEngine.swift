@@ -34,6 +34,7 @@ final class AudioEngine: @unchecked Sendable {
     private var rebuildWork: DispatchWorkItem?
     private var sessionObserversInstalled = false
     private var lastBuild: Double = 0
+    private var voiceProcessingOn = false
     private var tapFormat: (rate: Double, channels: AVAudioChannelCount) = (0, 0)
 
     // Voice receive state (only touched on voiceQueue).
@@ -76,6 +77,9 @@ final class AudioEngine: @unchecked Sendable {
             let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.recover() }
         }
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.recover()   // headset connected/disconnected
+        }
         nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleRebuild()
         }
@@ -87,6 +91,7 @@ final class AudioEngine: @unchecked Sendable {
     /// rebuild only happens when the mic format really changed (e.g. a headset was connected).
     private func recover() {
         guard let e = engine else { scheduleRebuild(); return }
+        if wantsVoiceProcessing() != voiceProcessingOn { scheduleRebuild(); return }
         let f = e.inputNode.outputFormat(forBus: 0)
         let sameInput = f.sampleRate == tapFormat.rate && f.channelCount == tapFormat.channels
         if sameInput {
@@ -131,8 +136,13 @@ final class AudioEngine: @unchecked Sendable {
         teardown()
         let e = AVAudioEngine()
         let input = e.inputNode
-        try? input.setVoiceProcessingEnabled(true)
-        if #available(iOS 17, macOS 14, *) {
+        // Echo cancellation is only needed when sound comes out of the phone itself. With a
+        // headset it stays off: better music quality, no ducking, and one shared media volume,
+        // so the phone's volume (and the Music slider) also controls YouTube.
+        let vp = wantsVoiceProcessing()
+        try? input.setVoiceProcessingEnabled(vp)
+        voiceProcessingOn = vp
+        if vp, #available(iOS 17, macOS 14, *) {
             input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
         }
 
@@ -298,6 +308,15 @@ final class AudioEngine: @unchecked Sendable {
               let t = player.playerTime(forNodeTime: nodeTime), t.sampleTime >= 0, t.sampleRate > 0 else { return nil }
         return (segmentStart + Double(t.sampleTime) / t.sampleRate,
                 AVAudioTime.seconds(forHostTime: nodeTime.hostTime) + outputLatency)
+    }
+
+    private func wantsVoiceProcessing() -> Bool {
+        #if os(iOS)
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+        return outputs.isEmpty || outputs.contains { $0 == .builtInSpeaker || $0 == .builtInReceiver }
+        #else
+        return true
+        #endif
     }
 
     private var outputLatency: Double {
