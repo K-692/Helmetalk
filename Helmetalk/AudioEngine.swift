@@ -61,6 +61,21 @@ final class AudioEngine: @unchecked Sendable {
         build()
     }
 
+    /// Makes sure our audio setup is in place and the engine runs (cheap when all is fine).
+    /// The YouTube web player shares the app's audio session and can switch it to playback-only
+    /// or deactivate it when a video pauses; that would silence voice and music until fixed.
+    func ensureSession() {
+        guard enabled else { return }
+        #if os(iOS)
+        let s = AVAudioSession.sharedInstance()
+        if s.category != .playAndRecord {
+            print("[HT] audio session was changed to \(s.category.rawValue); restoring")
+            configureSession()
+        }
+        #endif
+        if engine?.isRunning != true { recover() }
+    }
+
     func restartIfNeeded() {
         if enabled, engine?.isRunning != true { recover() }
     }
@@ -79,11 +94,13 @@ final class AudioEngine: @unchecked Sendable {
     private func configureSession() {
         #if os(iOS)
         let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playAndRecord, mode: .default,
-                           options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers])
+        let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
+        if s.category != .playAndRecord || s.mode != .default || s.categoryOptions != options {
+            try? s.setCategory(.playAndRecord, mode: .default, options: options)
+        }
         try? s.setPreferredIOBufferDuration(0.005)   // ~5 ms audio cycles: lowest practical latency
         try? s.setActive(true)
-        if s.isInputGainSettable { try? s.setInputGain(1) }   // mic boost: hardware gain at max
+        // Mic level is handled by automatic gain in MicPacketizer; the hardware gain stays at its default.
         #endif
     }
 
@@ -96,8 +113,13 @@ final class AudioEngine: @unchecked Sendable {
             let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.recover() }
         }
-        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.recover()   // headset connected/disconnected
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if raw == AVAudioSession.RouteChangeReason.categoryChange.rawValue {
+                self?.ensureSession()   // the YouTube web player changed the audio setup: put ours back
+            } else {
+                self?.recover()         // headset connected/disconnected
+            }
         }
         nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             self?.scheduleRebuild()
@@ -253,7 +275,8 @@ final class AudioEngine: @unchecked Sendable {
             let g = voiceGain
             for (i, b) in payload.enumerated() {
                 let x = MuLaw.decodeTable[Int(b)] * g
-                ch[i] = g > 1 ? tanhf(x) : x                     // soft limit when boosted
+                let m = abs(x)                                   // limiter: only peaks are rounded off
+                ch[i] = m <= 0.8 ? x : (x < 0 ? -1 : 1) * (0.8 + 0.2 * tanhf((m - 0.8) / 0.2))
             }
 
             v.jitter.append(buf)
@@ -365,7 +388,7 @@ final class AudioEngine: @unchecked Sendable {
 
     private func updateVoiceGain() {
         let steady = keepVoiceSteady && !voiceProcessingOn
-        let g = steady ? min(8, voiceVolume / max(systemVolume, 0.05)) : voiceVolume
+        let g = steady ? min(4, voiceVolume / max(systemVolume, 0.05)) : voiceVolume
         voiceQueue.async { self.voiceGain = g }
     }
 
@@ -409,8 +432,29 @@ private final class MicPacketizer {
         out.reserveCapacity(frame * 4)
     }
 
-    /// Mic boost at max: ×4 (+12 dB), soft-limited so loud speech doesn't crackle.
-    static let micBoost: Float = 4
+    // Automatic gain: quiet speech is lifted towards a steady level, loud speech is turned
+    // down before it can clip, so the voice is clear and never distorts.
+    private static let targetRMS: Float = 0.12    // about -18 dBFS
+    private static let noiseFloor: Float = 0.006  // below this it's background: don't lift it
+    private static let maxGain: Float = 3         // +9.5 dB at most
+    private static let minGain: Float = 0.5
+    private static let ceiling: Float = 0.9
+    private var gain: Float = 1.5
+
+    /// Applies automatic gain to one 10 ms frame. Peaks never exceed `ceiling`.
+    private func level(_ f: inout ArraySlice<Float>) {
+        var sum: Float = 0, peak: Float = 0
+        for v in f { sum += v * v; peak = max(peak, abs(v)) }
+        let rms = (sum / Float(max(f.count, 1))).squareRoot()
+        if rms > Self.noiseFloor {
+            let want = min(Self.maxGain, max(Self.minGain, Self.targetRMS / rms))
+            // Turn down quickly (no clipping), turn up slowly (no pumping).
+            gain += (want - gain) * (want < gain ? 0.5 : 0.04)
+        }
+        var g = gain
+        if peak * g > Self.ceiling { g = Self.ceiling / peak; gain = min(gain, g) }   // hard guarantee
+        for i in f.indices { f[i] *= g }
+    }
 
     func process(_ p: UnsafePointer<Float>, count n: Int, emit: (UInt32, [UInt8]) -> Void) {
         guard n > 0 else { return }
@@ -429,7 +473,9 @@ private final class MicPacketizer {
             pos += step
             if out.count >= frame {
                 var bytes = [UInt8](repeating: 0, count: frame)
-                for k in 0..<frame { bytes[k] = MuLaw.encode(tanhf(out[k] * Self.micBoost)) }
+                var f = out[0..<frame]
+                level(&f)
+                for (k, v) in f.enumerated() { bytes[k] = MuLaw.encode(v) }
                 out.removeFirst(frame)
                 emit(seq, bytes)
                 seq &+= 1

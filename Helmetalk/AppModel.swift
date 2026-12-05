@@ -455,24 +455,31 @@ final class AppModel {
         }
     }
 
-    private func startYouTube(_ vid: String, reload: Bool = false) {
+    /// Starts (or resumes) YouTube at the shared position.
+    /// A paused player is always started with a fresh load at that position: this is the same
+    /// path as starting a new song, which works on every phone no matter who pressed play.
+    /// Seeking a paused web player and calling play from code is what left phones silent.
+    private func startYouTube(_ vid: String, attempt: Int = 0) {
+        audio.ensureSession()
         let target = state.position(at: Clock.now() + seekLead)
-        if reload || youtube.videoID != vid {
+        if youtube.videoID != vid || !ytPlaying || attempt > 0 {
+            print("[HT] youtube start \(vid) at \(Int(target))s attempt \(attempt)")
             youtube.load(vid, at: target, play: true)
+        } else if let t = playerTime(), abs(t - target) < 1.0 {
+            youtube.play()                 // already playing in the right place
         } else {
-            // Already at the right place (e.g. resuming after a pause here): just play, no reload.
-            if let t = playerTime(), abs(t - target) < 1.0 {} else { youtube.seek(target) }
+            youtube.seek(target)           // a jump while playing
             youtube.play()
         }
-        // If the player hasn't started 4 s after a play/resume, load the song afresh, once.
-        guard !reload else { return }
+        // Check it really plays; if not, load it again (twice at most).
+        guard attempt < 2 else { return }
         let seq = state.seq
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.state.seq == seq, self.state.playing, self.isForeground,
-                      !self.ytPlaying, self.youtube.videoID == vid else { return }
+                      !self.ytPlaying, self.state.track.flatMap(Song.videoID) == vid else { return }
                 print("[HT] player didn't start, reloading")
-                self.startYouTube(vid, reload: true)
+                self.startYouTube(vid, attempt: attempt + 1)
             }
         }
     }
@@ -512,9 +519,9 @@ final class AppModel {
             ytPlaying = false
             // Paused by iOS or the player itself while we should be playing: resume in sync.
             let now = Clock.now()
-            if state.playing, isForeground, now - lastResume > 5 {
+            if state.playing, isForeground, now - lastResume > 5, let vid = state.track.flatMap(Song.videoID) {
                 lastResume = now
-                youtube.play()
+                startYouTube(vid, attempt: 1)   // fresh load at the shared position
             }
         case .ended:
             ytPlaying = false
@@ -676,6 +683,7 @@ final class AppModel {
         let now = Clock.now()
         ticks += 1
         if ticks % 2 == 0 {                                     // every second
+            audio.ensureSession()                               // voice and music never stay silent
             connectedIDs.forEach(ping)
             updateSignals(now: now)
         }
