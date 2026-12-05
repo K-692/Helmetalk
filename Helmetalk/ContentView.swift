@@ -126,7 +126,9 @@ struct ContentView: View {
 
             if model.duration > 0 {
                 VStack(spacing: 4) {
-                    ProgressBar(value: model.position / model.duration)
+                    ProgressBar(value: model.position / model.duration) { f in
+                        model.seek(to: f * model.duration)
+                    }
                     HStack {
                         Text(time(model.position))
                         Spacer()
@@ -141,15 +143,19 @@ struct ContentView: View {
                 Text(notice).font(.footnote).foregroundStyle(Theme.violetLight).multilineTextAlignment(.center)
             }
 
-            HStack(spacing: 44) {
+            HStack(spacing: 26) {
                 Button(action: model.previous) { Image(systemName: "backward.fill") }
                     .accessibilityLabel("Previous")
+                Button { model.skip(by: -10) } label: { Image(systemName: "gobackward.10") }
+                    .accessibilityLabel("Back 10 seconds")
                 Button(action: model.togglePlay) {
                     Image(systemName: model.state.playing ? "pause.circle.fill" : "play.circle.fill")
                         .font(.system(size: 60))
                         .foregroundStyle(Theme.gradient)
                 }
                 .accessibilityLabel(model.state.playing ? "Pause" : "Play")
+                Button { model.skip(by: 10) } label: { Image(systemName: "goforward.10") }
+                    .accessibilityLabel("Forward 10 seconds")
                 Button(action: model.next) { Image(systemName: "forward.fill") }
                     .accessibilityLabel("Next")
             }
@@ -444,16 +450,31 @@ private struct SystemVolumeSlider: UIViewRepresentable {
     func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
+/// Drag or tap to jump; the jump is sent once, when the finger lifts.
 private struct ProgressBar: View {
     let value: Double
+    var onSeek: (Double) -> Void = { _ in }
+    @State private var dragging: Double?
+
     var body: some View {
         GeometryReader { geo in
+            let shown = dragging ?? min(max(value.isFinite ? value : 0, 0), 1)
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.12))
-                Capsule().fill(Theme.gradient)
-                    .frame(width: geo.size.width * min(max(value.isFinite ? value : 0, 0), 1))
+                Capsule().fill(Color.white.opacity(0.12)).frame(height: 6)
+                Capsule().fill(Theme.gradient).frame(width: geo.size.width * shown, height: 6)
+                Circle().fill(Theme.text).frame(width: 14, height: 14)
+                    .offset(x: geo.size.width * shown - 7)
             }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { g in dragging = min(max(g.location.x / max(geo.size.width, 1), 0), 1) }
+                .onEnded { _ in
+                    if let f = dragging { onSeek(f) }
+                    dragging = nil
+                })
         }
-        .frame(height: 6)
+        .frame(height: 24)
+        .accessibilityLabel("Song position")
     }
 }

@@ -147,6 +147,8 @@ final class YouTubePlayer: NSObject, WKScriptMessageHandler {
         webView.isOpaque = false
         webView.backgroundColor = .black
         webView.scrollView.isScrollEnabled = false
+        // All control goes through the app's buttons so both phones hear about it.
+        webView.isUserInteractionEnabled = false
         // YouTube asks embedded players in apps to identify the app through the page origin.
         let origin = "https://" + (Bundle.main.bundleIdentifier ?? "helmetalk").lowercased()
         webView.loadHTMLString(Self.page(origin: origin), baseURL: URL(string: origin))

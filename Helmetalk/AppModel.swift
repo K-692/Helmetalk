@@ -49,13 +49,12 @@ final class AppModel {
     @ObservationIgnored private var ticks = 0
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var started = false
-    /// How far ahead to seek YouTube so it lands on time; learned from each correction.
-    @ObservationIgnored private var seekLead = 0.3
+    /// YouTube starts this far ahead of the shared start time to cover seek/load time.
+    @ObservationIgnored private let seekLead = 0.3
     @ObservationIgnored private var lastResume: Double = 0
-    @ObservationIgnored private var ytBuffering = false
-    @ObservationIgnored private var seekIssuedAt: Double?
-    @ObservationIgnored private var seeksInARow = 0
-    @ObservationIgnored private var syncPausedUntil: Double = 0
+    /// Last position read from the YouTube player: (seconds, read at, playing).
+    @ObservationIgnored private var ytTime: (t: Double, at: Double)?
+    @ObservationIgnored private var ytPlaying = false
     @ObservationIgnored private var driftStrikes = 0
 
     private var isForeground: Bool { UIApplication.shared.applicationState == .active }
@@ -206,7 +205,27 @@ final class AppModel {
             if let first = songs.first { play(first.id) }
             return
         }
-        commit(track: state.track, position: state.position(at: Clock.now()), playing: !state.playing)
+        commit(track: state.track, position: currentPosition(), playing: !state.playing)
+    }
+
+    /// Jump to a point in the song (forward or back). Both phones follow.
+    func seek(to seconds: Double) {
+        guard state.track != nil else { return }
+        let d = duration > 0 ? duration - 1 : seconds
+        commit(track: state.track, position: max(0, min(seconds, d)), playing: state.playing)
+    }
+
+    func skip(by seconds: Double) { seek(to: currentPosition() + seconds) }
+
+    /// Where the song really is on this phone. For YouTube that is the player's own time,
+    /// which can differ from the shared timeline after buffering.
+    private func currentPosition() -> Double { playerTime() ?? state.position(at: Clock.now()) }
+
+    /// The YouTube player's own time, if read recently.
+    private func playerTime() -> Double? {
+        let now = Clock.now()
+        guard isYouTube, let y = ytTime, now - y.at < 2 else { return nil }
+        return y.t + (ytPlaying && state.playing ? now - y.at : 0)
     }
 
     var queue: [Song] { state.queue }
@@ -221,7 +240,7 @@ final class AppModel {
     }
 
     func previous() {
-        if state.position(at: Clock.now()) > 3 {
+        if currentPosition() > 3 {
             commit(track: state.track, position: 0, playing: state.playing)
         } else {
             step(-1)
@@ -303,17 +322,20 @@ final class AppModel {
         let trackChanged = s.track != old.track
         state = s
         let now = Clock.now()
+        // Nothing a rider did changed playback (only the queue, or a reconnect repeating the same
+        // state): leave the player alone. YouTube is only moved for a real jump (> 1 s).
+        let tolerance = s.track.flatMap(Song.videoID) != nil ? 1.0 : 0.05
         if !force, s.track != nil, !trackChanged, s.playing == old.playing,
-           abs(s.position(at: now) - old.position(at: now)) < 0.05 { return }   // only the queue changed
+           abs(s.position(at: now) - old.position(at: now)) < tolerance { return }
         lastResync = Clock.now()
-        if trackChanged { duration = 0; notice = nil; seeksInARow = 0; syncPausedUntil = 0; driftStrikes = 0 }
+        if trackChanged { duration = 0; notice = nil; driftStrikes = 0; ytTime = nil; ytPlaying = false }
         audio.keepVoiceSteady = s.track.flatMap(Song.videoID) != nil
         guard let track = s.track else {
             audio.stopMusic(); youtube.pause(); return
         }
         if let vid = Song.videoID(track) {
             audio.stopMusic()
-            applyYouTube(vid, s, continuing: !force && !trackChanged && old.playing && s.playing)
+            applyYouTube(vid, s)
             if !songs.contains(where: { $0.id == track }) {
                 Task { await addYouTubeSong(id: track, title: s.title) }
             }
@@ -326,17 +348,17 @@ final class AppModel {
         applyLocal(track, s)
     }
 
-    private func applyYouTube(_ vid: String, _ s: PlaybackState, continuing: Bool) {
+    /// YouTube is synced only on events: a new song, play, pause, a jump, or reconnecting.
+    /// Between events each phone just plays; nothing re-checks or re-seeks on a timer.
+    private func applyYouTube(_ vid: String, _ s: PlaybackState) {
         let now = Clock.now()
-        // Same song keeps playing and only the timeline moved (the other phone re-synced):
-        // don't seek now; the next sync check seeks only if this phone is really off.
-        if continuing && youtube.videoID == vid {
-            lastResync = now - 10
-            return
-        }
         guard s.playing else {
             if youtube.videoID != vid { youtube.load(vid, at: s.position, play: false) }
-            else { youtube.pause(); youtube.seek(s.position) }
+            else {
+                let here = playerTime()
+                youtube.pause()
+                if here.map({ abs($0 - s.position) >= 1.0 }) ?? true { youtube.seek(s.position) }
+            }
             return
         }
         // Wait for a start time in the future, then start slightly ahead to cover seek time.
@@ -359,7 +381,8 @@ final class AppModel {
         if youtube.videoID != vid {
             youtube.load(vid, at: target, play: true)
         } else {
-            youtube.seek(target)
+            // Already at the right place (e.g. resuming after a pause here): just play, no reload.
+            if let t = playerTime(), abs(t - target) < 1.0 {} else { youtube.seek(target) }
             youtube.play()
         }
     }
@@ -389,19 +412,14 @@ final class AppModel {
         guard isYouTube else { return }
         switch e {
         case .buffering:
-            ytBuffering = true
+            ytPlaying = false
         case .playing(let d):
-            ytBuffering = false
-            if let t = seekIssuedAt {
-                // How long a seek really takes on this connection: start that far ahead next time.
-                seekLead = min(4, max(0.1, 0.6 * seekLead + 0.4 * (Clock.now() - t)))
-                seekIssuedAt = nil
-            }
+            ytPlaying = true
             if d > 0, abs(duration - d) > 0.5 { duration = d }
             if notice != nil { notice = nil }
             if !state.playing { youtube.pause(); return }
-            lastResync = Clock.now()   // let playback settle ~4 s before checking sync
         case .paused:
+            ytPlaying = false
             // Paused by iOS or the player itself while we should be playing: resume in sync.
             let now = Clock.now()
             if state.playing, isForeground, now - lastResume > 5 {
@@ -409,7 +427,17 @@ final class AppModel {
                 youtube.play()
             }
         case .ended:
-            if state.playing && (!online || isLeader) { next() }
+            ytPlaying = false
+            guard state.playing else { return }
+            if !online || isLeader { next(); return }
+            // The other phone moves on; if it doesn't (its player stalled), move on after 10 s.
+            let seq = state.seq
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.state.seq == seq, self.state.playing else { return }
+                    self.next()
+                }
+            }
         case .error(let code):
             notice = [101, 150, 152].contains(code)
                 ? "The owner doesn't allow this video in other apps. Try another upload of the song."
@@ -535,20 +563,21 @@ final class AppModel {
 
         let pos = state.position(at: now)
         let shown = (duration > 0 ? min(pos, duration) : pos).rounded()
-        if position != shown { position = shown }   // whole seconds: fewer screen updates
+        if !isYouTube || !state.playing, position != shown { position = shown }   // whole seconds
         guard state.playing, state.track != nil else { return }
 
         if isYouTube {
-            if !isForeground {
-                if duration > 0, pos > duration + 4, !online || isLeader { next() }
-                return
-            }
-            if duration > 0, pos > duration + 4, !online || isLeader { next(); return }  // missed "ended"
-            guard !ytBuffering, now - lastResync > 4 else { return }
-            lastResync = now
+            // Read the player's time for the progress bar and for the next play/pause/jump.
+            // This never moves the player.
+            guard isForeground else { return }
             let track = state.track
             youtube.currentTime { [weak self] t, at in
-                MainActor.assumeIsolated { self?.correctYouTube(t, at: at, track: track) }
+                MainActor.assumeIsolated {
+                    guard let self, self.state.track == track else { return }
+                    self.ytTime = (t, at)
+                    let shown = (self.duration > 0 ? min(t, self.duration) : t).rounded()
+                    if self.position != shown { self.position = shown }
+                }
             }
             return
         }
@@ -569,38 +598,5 @@ final class AppModel {
         } else {
             driftStrikes = 0
         }
-    }
-
-    /// YouTube streams can stall to buffer, so the player is never forced to a fixed clock:
-    /// - alone, or the leader: the shared timeline follows this player (no seeking at all);
-    ///   the leader shares the corrected timeline so the other phone can follow.
-    /// - the other phone: seeks only when more than 1 s off, learning how long a seek takes.
-    private func correctYouTube(_ t: Double, at: Double, track: String?) {
-        guard state.playing, state.track == track else { return }
-        let error = t - state.position(at: at)          // > 0: ahead
-        if !online || isLeader {
-            guard abs(error) > 0.4 else { return }
-            var s = state
-            s.position = t
-            s.anchor = at
-            if online {
-                s.seq += 1
-                s.origin = link.myID
-                state = s
-                sendState()
-            } else {
-                state = s
-            }
-            return
-        }
-        let now = Clock.now()
-        guard abs(error) > 1.0 else { seeksInARow = 0; return }
-        guard now >= syncPausedUntil else { return }
-        // If seeking keeps failing to settle (slow network), stop chasing for a while
-        // instead of looping over the same part of the song.
-        if seeksInARow >= 3 { seeksInARow = 0; syncPausedUntil = now + 30; return }
-        seeksInARow += 1
-        seekIssuedAt = now
-        youtube.seek(state.position(at: now + seekLead))
     }
 }
