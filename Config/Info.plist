@@ -10,6 +10,7 @@
 	<array>
 		<string>_helmetalk._tcp</string>
 		<string>_helmetalk._udp</string>
+		<string>_htlink._tcp</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>

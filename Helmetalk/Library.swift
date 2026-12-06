@@ -44,6 +44,9 @@ enum Library {
         return (try? FileManager.default.copyItem(at: source, to: dest)) != nil
     }
 
+    /// Whether this iPhone can keep and play a song with this file name (format check).
+    static func canStore(_ name: String) -> Bool { sanitize(name) != nil }
+
     /// Only a bare audio file name is accepted (never a path).
     private static func sanitize(_ name: String) -> String? {
         let base = (name as NSString).lastPathComponent

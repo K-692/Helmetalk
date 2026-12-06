@@ -376,7 +376,7 @@ final class AppModel {
         guard state.preparing, state.origin == link.myID, let t = state.track else { return }
         let missing = connectedIDs.subtracting(ready)
         updateHandoffNotice()
-        guard Library.url(for: t) != nil, missing.isEmpty else { return }
+        guard Library.url(for: t) != nil || !Library.canStore(t), missing.isEmpty else { return }   // unplayable here: don't hold others up
         startHandedOffSong()
     }
 
@@ -445,16 +445,24 @@ final class AppModel {
     }
 
     private func applyLocal(_ track: String, _ s: PlaybackState) {
+        guard Library.canStore(track) else {
+            // e.g. an Ogg/Opus file from an Android phone: tell the group not to wait for us.
+            audio.stopMusic()
+            notice = "This song's format can't play on iPhone"
+            if s.preparing, s.origin != link.myID { link.send(Wire.encode(.haveTrack(track)), reliable: true) }
+            return
+        }
         guard let url = Library.url(for: track) else {
             audio.stopMusic(); fetch(track); return
         }
+        // Report having the file even if this phone can't play its format, so nobody waits for us.
+        if s.preparing { reportHave(track) }
         guard let d = audio.prepare(url), d > 0 else {
             audio.stopMusic(); notice = "Can't play this song"; return
         }
         notice = nil
         duration = d
         updateHandoffNotice()
-        if s.preparing { reportHave(track) }
         if s.playing {
             let start = max(s.anchor, Clock.now() + 0.05)
             audio.playMusic(from: s.position(at: start), at: start)

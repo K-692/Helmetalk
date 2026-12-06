@@ -520,7 +520,7 @@ private struct LobbySheet: View {
                 } header: {
                     Text("Nearby riders")
                 } footer: {
-                    Text("Everyone near you who pressed Start shows up here. Riders you connect stay in your group: if someone drops out of range, they rejoin by themselves when they're close again.")
+                    Text("Everyone near you who pressed Start shows up here. Riders you connect stay in your group: if someone drops out of range, they rejoin by themselves when they're close again.\n\nRiding with Android phones too? Turn on one rider's phone hotspot and have everyone join it (no internet is used).")
                 }
             }
             .scrollContentBackground(.hidden)
