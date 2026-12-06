@@ -137,6 +137,7 @@ struct ContentView: View {
                     ProgressBar(value: model.position / model.duration) { f in
                         model.seek(to: f * model.duration)
                     }
+                    .disabled(model.state.preparing)
                     HStack {
                         Text(time(model.position))
                         Spacer()
@@ -155,14 +156,25 @@ struct ContentView: View {
                 Button(action: model.previous) { Image(systemName: "backward.fill") }
                     .accessibilityLabel("Previous")
                 Button { model.skip(by: -10) } label: { Image(systemName: "gobackward.10") }
+                    .disabled(model.state.preparing)
                     .accessibilityLabel("Back 10 seconds")
-                Button(action: model.togglePlay) {
-                    Image(systemName: model.state.playing ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 60))
-                        .foregroundStyle(Theme.gradient)
+                if model.state.preparing {
+                    // The song is being handed to every rider; it starts by itself for everyone.
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(Theme.violet)
+                        .frame(width: 60, height: 60)
+                        .accessibilityLabel("Waiting until every rider has the song")
+                } else {
+                    Button(action: model.togglePlay) {
+                        Image(systemName: model.state.playing ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 60))
+                            .foregroundStyle(Theme.gradient)
+                    }
+                    .accessibilityLabel(model.state.playing ? "Pause" : "Play")
                 }
-                .accessibilityLabel(model.state.playing ? "Pause" : "Play")
                 Button { model.skip(by: 10) } label: { Image(systemName: "goforward.10") }
+                    .disabled(model.state.preparing)
                     .accessibilityLabel("Forward 10 seconds")
                 Button(action: model.next) { Image(systemName: "forward.fill") }
                     .accessibilityLabel("Next")

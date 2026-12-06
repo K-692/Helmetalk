@@ -240,6 +240,7 @@ final class AppModel {
     // MARK: Music commands (either phone)
 
     func togglePlay() {
+        guard !state.preparing else { return }   // the song starts by itself once every rider has it
         guard state.track != nil else {
             if let first = songs.first { play(first.id) }
             return
@@ -249,7 +250,7 @@ final class AppModel {
 
     /// Jump to a point in the song (forward or back). Both phones follow.
     func seek(to seconds: Double) {
-        guard state.track != nil else { return }
+        guard state.track != nil, !state.preparing else { return }
         let d = duration > 0 ? duration - 1 : seconds
         commit(track: state.track, position: max(0, min(seconds, d)), playing: state.playing)
     }
@@ -269,7 +270,7 @@ final class AppModel {
     }
 
     func previous() {
-        if state.position(at: Clock.now()) > 3 {
+        if state.position(at: Clock.now()) > 3, !state.preparing {
             commit(track: state.track, position: 0, playing: state.playing)
         } else {
             step(-1)
