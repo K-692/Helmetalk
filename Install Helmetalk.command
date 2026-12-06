@@ -1,15 +1,17 @@
 #!/bin/bash
 # Helmetalk one-click installer.
 #
-# Double-click this file in Finder. It builds Helmetalk and installs it on every
-# iPhone paired with this Mac (USB, or Wi-Fi once paired). With a free Apple ID the
-# app stops opening 7 days after it was signed; run this again to renew it.
+# Double-click this file in Finder. The first time, it asks which Apple ID (signing team)
+# to use and which iPhones should get Helmetalk, and remembers your answers. Each later
+# run builds the app and installs it on those iPhones. With a free Apple ID the app stops
+# opening 7 days after it was signed; running this again (or --auto-on) renews it.
 #
-#   ./Install\ Helmetalk.command            build + install now
+#   ./Install\ Helmetalk.command            build + install on your saved iPhones
+#   ./Install\ Helmetalk.command --setup    choose the Apple ID and iPhones again
 #   ./Install\ Helmetalk.command --auto-on  also renew automatically (checks daily)
 #   ./Install\ Helmetalk.command --auto-off stop automatic renewal
-#   ./Install\ Helmetalk.command --status   show devices and expiry
-#   ONLY_DEVICE=Sanghita ./Install\ Helmetalk.command   install on matching phones only
+#   ./Install\ Helmetalk.command --status   show your settings, iPhones and days left
+#   ONLY_DEVICE=Name ./Install\ Helmetalk.command   this time, only phones whose name matches
 
 set -uo pipefail
 
@@ -89,52 +91,75 @@ if ! "$XB" -showsdks 2>/dev/null | grep -q iphoneos; then
     "$XB" -downloadPlatform iOS || die "Couldn't download the iOS platform. Open Xcode › Settings › Components."
 fi
 
-# ── Team and bundle id ──────────────────────────────────────────────────────
-TEAM_ID=""; BUNDLE_ID=""
+# ── Saved settings ──────────────────────────────────────────────────────────
+# TEAM_ID / BUNDLE_ID: who signs the app. APPLE_ID: shown in reminders only.
+# DEVICE_UDIDS / DEVICE_NAMES: the iPhones to install on and keep renewed.
+TEAM_ID=""; BUNDLE_ID=""; APPLE_ID=""; DEVICE_UDIDS=""; DEVICE_NAMES=""
 [[ -f "$CONFIG" ]] && source "$CONFIG"
+save_config() {
+    ( umask 077; printf 'TEAM_ID=%q\nBUNDLE_ID=%q\nAPPLE_ID=%q\nDEVICE_UDIDS=%q\nDEVICE_NAMES=%q\n' \
+        "$TEAM_ID" "$BUNDLE_ID" "$APPLE_ID" "$DEVICE_UDIDS" "$DEVICE_NAMES" > "$CONFIG" )
+}
 
-
-find_team() {
-    # 1) Teams Xcode knows from Settings › Accounts (personal/free team preferred)
+# Teams Xcode knows from Settings › Accounts, one per line: teamID<TAB>name (free/personal first).
+list_teams() {
     defaults export com.apple.dt.Xcode - 2>/dev/null | /usr/bin/python3 -c '
 import plistlib, sys
 try: d = plistlib.loads(sys.stdin.buffer.read())
 except Exception: sys.exit()
-teams = []
+teams, seen = [], set()
 for key in ("IDEProvisioningTeamByIdentifier", "IDEProvisioningTeams"):
     for v in (d.get(key) or {}).values():
-        teams += v if isinstance(v, list) else [v]
-teams = [t for t in teams if isinstance(t, dict) and t.get("teamID")]
+        for t in (v if isinstance(v, list) else [v]):
+            if isinstance(t, dict) and t.get("teamID") and t["teamID"] not in seen:
+                seen.add(t["teamID"]); teams.append(t)
 teams.sort(key=lambda t: not t.get("isFreeProvisioningTeam", False))
-print(teams[0]["teamID"] if teams else "")'
-}
-find_team_from_cert() {
+for t in teams: print(t["teamID"] + "\t" + t.get("teamName", "Team"))'
     security find-certificate -a -c "Apple Development" -p 2>/dev/null \
-        | openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' | head -1
+        | openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1\tDevelopment certificate team/p' | head -1
 }
 
-[[ -z "$TEAM_ID" ]] && TEAM_ID="$(find_team)"
-[[ -z "$TEAM_ID" ]] && TEAM_ID="$(find_team_from_cert)"
-if [[ -z "$TEAM_ID" ]]; then
-    $AUTO && die "No Apple ID in Xcode. Run 'Install Helmetalk.command' once by hand."
-    warn "Xcode has no Apple ID yet."
-    say  "In Xcode: Settings › Accounts › + › Apple ID, and sign in. A free Apple ID works."
-    say  "Then select your (Personal) Team › Manage Certificates… › + › Apple Development › Done."
-    open -a "$XCODE_APP"
-    read -r -p "Press Return once you've done both… " _ || true
-    TEAM_ID="$(find_team)"; [[ -z "$TEAM_ID" ]] && TEAM_ID="$(find_team_from_cert)"
-    [[ -z "$TEAM_ID" ]] && read -r -p "Team ID (10 characters, shown in Settings › Accounts): " TEAM_ID
-    [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || die "That isn't a valid Team ID."
-fi
-# Free accounts need a bundle id unique to the team.
-[[ -z "$BUNDLE_ID" ]] && BUNDLE_ID="com.helmetalk.$(echo "$TEAM_ID" | tr 'A-Z' 'a-z')"
-( umask 077; printf 'TEAM_ID=%q\nBUNDLE_ID=%q\n' "$TEAM_ID" "$BUNDLE_ID" > "$CONFIG" )
+choose_team() {
+    say "Step 1 of 2: the Apple ID that signs Helmetalk"
+    read -r -p "  Apple ID email (only used in reminders; press Return to skip): " APPLE_ID || APPLE_ID=""
+    while true; do
+        local teams; teams="$(list_teams | awk -F'\t' '!seen[$1]++')"
+        if [[ -z "$teams" ]]; then
+            warn "Xcode has no Apple ID yet."
+            say  "In Xcode: Settings › Accounts › + › Apple ID${APPLE_ID:+ ($APPLE_ID)}, and sign in. A free Apple ID works."
+            say  "Then select your (Personal) Team › Manage Certificates… › + › Apple Development › Done."
+            open -a "$XCODE_APP"
+            read -r -p "  Press Return once you've done both… " _ || true
+            continue
+        fi
+        echo "  Signing teams on this Mac:"
+        local n=0 line; local -a ids=()
+        while IFS=$'\t' read -r tid tname; do n=$((n+1)); ids+=("$tid"); echo "    $n) $tname  [$tid]"; done <<< "$teams"
+        echo "    a) Add another Apple ID in Xcode first"
+        local pick; read -r -p "  Choose [1]: " pick || pick=""
+        pick="${pick:-1}"
+        if [[ "$pick" == a ]]; then
+            say "In Xcode: Settings › Accounts › + › Apple ID, sign in, then add an Apple Development certificate."
+            open -a "$XCODE_APP"; read -r -p "  Press Return when done… " _ || true; continue
+        fi
+        if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= n )); then
+            local new="${ids[$((pick-1))]}"
+            [[ "$new" != "$TEAM_ID" ]] && BUNDLE_ID=""     # a new team needs its own bundle id
+            TEAM_ID="$new"; break
+        fi
+        warn "Please type one of the numbers."
+    done
+    # Free accounts need a bundle id unique to the team.
+    [[ -z "$BUNDLE_ID" ]] && BUNDLE_ID="com.helmetalk.$(echo "$TEAM_ID" | tr 'A-Z' 'a-z')"
+    ok "Signing with team $TEAM_ID (app id $BUNDLE_ID)."
+}
 
 # ── Devices ─────────────────────────────────────────────────────────────────
 JSON="$(mktemp -t helmetalk)"; trap 'rm -f "$JSON"' EXIT
 xcrun devicectl list devices --json-output "$JSON" >/dev/null 2>&1 || die "Couldn't list devices (devicectl failed)."
 # Lines: identifier<TAB>udid<TAB>name<TAB>developerMode<TAB>reachable
-DEVICES="$(/usr/bin/python3 - "$JSON" <<'PY'
+list_devices() {
+    /usr/bin/python3 - "$JSON" <<'PY'
 import json, sys
 for d in json.load(open(sys.argv[1])).get("result", {}).get("devices", []):
     hw, cp, dp = d.get("hardwareProperties", {}), d.get("connectionProperties", {}), d.get("deviceProperties", {})
@@ -143,7 +168,50 @@ for d in json.load(open(sys.argv[1])).get("result", {}).get("devices", []):
     print("\t".join([d.get("identifier", ""), hw.get("udid", ""), dp.get("name", "iPhone"),
                      str(dp.get("developerModeStatus", "unknown")), "yes" if reachable else "no"]))
 PY
-)"
+}
+DEVICES="$(list_devices)"
+
+
+choose_devices() {
+    say "Step 2 of 2: the iPhones that should get Helmetalk and be kept renewed"
+    while true; do
+        if [[ -z "$DEVICES" ]]; then
+            warn "No iPhones are paired with this Mac yet."
+            say  "Plug each iPhone in with a cable, unlock it and tap 'Trust This Computer'."
+            read -r -p "  Press Return to look again… " _ || true
+            xcrun devicectl list devices --json-output "$JSON" >/dev/null 2>&1; DEVICES="$(list_devices)"; continue
+        fi
+        echo "  iPhones paired with this Mac:"
+        local n=0; local -a udids=() names=()
+        while IFS=$'\t' read -r _ udid name _ reach; do
+            [[ -z "$udid" ]] && continue
+            n=$((n+1)); udids+=("$udid"); names+=("$name")
+            local mark=" "; [[ ",$DEVICE_UDIDS," == *",$udid,"* ]] && mark="✓"
+            echo "    $n) $mark $name$([[ $reach == yes ]] || echo '  (not reachable right now)')"
+        done <<< "$DEVICES"
+        echo "    r) Refresh the list (after plugging in another iPhone)"
+        local pick; read -r -p "  Which ones? Numbers separated by spaces or commas, or 'all' [all]: " pick || pick=""
+        pick="${pick:-all}"
+        if [[ "$pick" == r ]]; then
+            xcrun devicectl list devices --json-output "$JSON" >/dev/null 2>&1; DEVICES="$(list_devices)"; continue
+        fi
+        local -a chosen=() chosenNames=()
+        if [[ "$pick" == all ]]; then chosen=("${udids[@]}"); chosenNames=("${names[@]}")
+        else
+            local ok_pick=true k
+            for k in ${pick//,/ }; do
+                if [[ "$k" =~ ^[0-9]+$ ]] && (( k >= 1 && k <= n )); then chosen+=("${udids[$((k-1))]}"); chosenNames+=("${names[$((k-1))]}")
+                else ok_pick=false; fi
+            done
+            $ok_pick && [[ ${#chosen[@]} -gt 0 ]] || { warn "Please type numbers from the list."; continue; }
+        fi
+        DEVICE_UDIDS="$(IFS=,; echo "${chosen[*]}")"
+        DEVICE_NAMES="$(IFS=,; echo "${chosenNames[*]}")"
+        [[ ${#chosen[@]} -gt 3 ]] && warn "A free Apple ID can only sign for 3 devices; extra ones will fail."
+        ok "Saved: ${DEVICE_NAMES//,/, }."
+        break
+    done
+}
 
 expiry_days() {  # days left on the profile inside a built app; empty if unknown
     [[ -f "$1/embedded.mobileprovision" ]] || return
@@ -152,12 +220,25 @@ expiry_days() {  # days left on the profile inside a built app; empty if unknown
     /usr/bin/python3 -c "import datetime as d,sys; e=d.datetime.fromisoformat(sys.argv[1].replace('Z','+00:00')); print(round((e-d.datetime.now(d.timezone.utc)).total_seconds()/86400,1))" "$exp"
 }
 
+# ── First run, or --setup: choose the Apple ID team and the iPhones ─────────
+if [[ "$MODE" == "--setup" ]] || [[ "$MODE" != "--status" && ( -z "$TEAM_ID" || -z "$DEVICE_UDIDS" ) ]]; then
+    $AUTO && die "Helmetalk installer isn't set up yet. Double-click 'Install Helmetalk.command' once."
+    [[ "$MODE" == "--setup" || -z "$TEAM_ID" ]] && choose_team
+    choose_devices
+    save_config
+    [[ "$MODE" == "--setup" ]] && { read -r -p "Install on them now? [Y/n]: " now || now=""; [[ "$now" =~ ^[Nn] ]] && finish 0; }
+    MODE=install
+fi
+
 if [[ "$MODE" == "--status" ]]; then
-    say "Team $TEAM_ID, bundle id $BUNDLE_ID"
+    say "Apple ID: ${APPLE_ID:-not given}  ·  team $TEAM_ID  ·  app id $BUNDLE_ID"
+    say "Saved iPhones: ${DEVICE_NAMES//,/, }"
     left="$(expiry_days "$APP")"; [[ -n "$left" ]] && say "Last build expires in $left days."
     [[ -z "$DEVICES" ]] && warn "No iPhones paired with this Mac."
-    while IFS=$'\t' read -r _ _ name dev reach; do
-        [[ -n "$name" ]] && echo "   • $name  (reachable: $reach, developer mode: $dev)"
+    while IFS=$'\t' read -r _ udid name dev reach; do
+        [[ -z "$name" ]] && continue
+        saved="  "; [[ ",$DEVICE_UDIDS," == *",$udid,"* ]] && saved="✓ "
+        echo "   $saved$name  (reachable: $reach, developer mode: $dev)"
     done <<< "$DEVICES"
     launchctl print "gui/$(id -u)/$AGENT_ID" >/dev/null 2>&1 && say "Automatic renewal: on" || say "Automatic renewal: off"
     finish 0
@@ -170,17 +251,25 @@ if $AUTO; then
     fi
 fi
 
-READY=(); while IFS=$'\t' read -r ident udid name dev reach; do
+READY=(); FOUND=","; while IFS=$'\t' read -r ident udid name dev reach; do
     [[ -z "$ident" ]] && continue
-    # ONLY_DEVICE="part of a name" limits the install to matching phones.
+    # Only the iPhones chosen in setup; ONLY_DEVICE="part of a name" narrows it further.
+    [[ ",$DEVICE_UDIDS," == *",$udid,"* ]] || continue
+    FOUND+="$udid,"
     [[ -n "${ONLY_DEVICE:-}" && "$name" != *"$ONLY_DEVICE"* ]] && continue
     if [[ "$reach" != yes ]]; then warn "$name isn't reachable (plug it in or join the same Wi-Fi)."; continue; fi
     [[ "$dev" == "disabled" ]] && warn "$name: turn on Settings › Privacy & Security › Developer Mode, then restart it."
     READY+=("$ident|$udid|$name")
 done <<< "$DEVICES"
 
+# Saved iPhones this Mac can't see at all (unpaired or forgotten).
+IFS=',' read -r -a SAVED <<< "$DEVICE_UDIDS"; IFS=',' read -r -a SAVED_NAMES <<< "$DEVICE_NAMES"
+for k in "${!SAVED[@]}"; do
+    [[ "$FOUND" == *",${SAVED[$k]},"* ]] || warn "${SAVED_NAMES[$k]:-An iPhone} isn't paired with this Mac any more (plug it in once, or run --setup)."
+done
+
 if [[ ${#READY[@]} -eq 0 ]]; then
-    die "No iPhone found. Plug one in with a cable, unlock it and tap 'Trust This Computer', then run this again."
+    die "None of your saved iPhones is reachable. Plug one in (or join the same Wi-Fi), unlock it, then run this again. To change the list: --setup"
 fi
 
 # ── Build (fresh profile each time so the 7 days restart) ──────────────────
@@ -254,10 +343,10 @@ if ! "$XB" -project "$ROOT/Helmetalk.xcodeproj" -scheme Helmetalk -configuration
         PROFILE="$(find_valid_profile "${UDIDS[@]}")"
         if [[ -z "$PROFILE" ]] || ! sign_with_profile "$PROFILE"; then
             $AUTO || open -a "$XCODE_APP"
-            die "Xcode is signed out of your Apple ID. Open Xcode › Settings › Accounts, sign in again (remove and re-add the account if it shows an error), then run this again."
+            die "Xcode is signed out of your Apple ID${APPLE_ID:+ ($APPLE_ID)}. Open Xcode › Settings › Accounts, sign in again (remove and re-add the account if it shows an error), then run this again."
         fi
         warn "Xcode is signed out of your Apple ID, so this install reuses the current signing (not renewed)."
-        warn "Before it expires, sign in again in Xcode › Settings › Accounts so renewal works."
+        warn "Before it expires, sign in again${APPLE_ID:+ as $APPLE_ID} in Xcode › Settings › Accounts so renewal works."
     else
         grep -E "error:" "$STATE/build.log" | sort -u | head -15
         die "Build failed. Full log: $STATE/build.log"

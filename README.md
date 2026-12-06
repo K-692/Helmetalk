@@ -61,18 +61,24 @@
 3. Plug in your iPhone, select it as the run destination and press **Run**.
 4. On the iPhone, enable **Settings › Privacy & Security › Developer Mode**. After the first install, trust your developer profile in **Settings › General › VPN & Device Management**.
 
-### Option B: one-click installer (macOS)
+### Option B: one-click installer and 7-day renewal (macOS)
 
-Double-click **`Install Helmetalk.command`**. It builds the app and installs it on every iPhone connected to or paired with the Mac.
+Double-click **`Install Helmetalk.command`**. The first time, it asks two questions and remembers the answers:
+
+1. **Which Apple ID signs the app**: it lists the signing teams of the Apple IDs added to Xcode (**Xcode › Settings › Accounts**) and lets you add one if there are none. You can type the Apple ID email; it's only used in reminders.
+2. **Which iPhones get Helmetalk**: it lists the iPhones paired with your Mac (plug each one in once and tap **Trust**). Pick some or all.
+
+After that, each run builds the app and installs it on your chosen iPhones, which restarts the 7-day period.
 
 | Command | What it does |
 |---|---|
-| `./Install\ Helmetalk.command` | Build and install on all connected iPhones |
-| `ONLY_DEVICE="Name" ./Install\ Helmetalk.command` | Install only on phones whose name matches |
-| `--auto-on` / `--auto-off` | Daily automatic re-signing at 20:00 (free Apple IDs) |
-| `--status` | Show devices and days left before re-signing |
+| `./Install\ Helmetalk.command` | Build and install on your saved iPhones (renews them) |
+| `--setup` | Choose the Apple ID and iPhones again (for example, a new phone) |
+| `--auto-on` / `--auto-off` | Renew automatically: checked daily at 20:00, renewed when under 2 days remain |
+| `--status` | Show your Apple ID, saved iPhones, reachability and days left |
+| `ONLY_DEVICE="Name" ./Install\ Helmetalk.command` | This time, install only on phones whose name matches |
 
-First time only, sign in to **Xcode › Settings › Accounts** with your Apple ID. The installer detects your team, picks a unique bundle ID, and guides you through the rest. Settings and logs are kept in `~/Library/Application Support/Helmetalk-Installer/`.
+Settings and logs are kept on your Mac in `~/Library/Application Support/Helmetalk-Installer/` (never in the repository). For automatic renewal, the iPhones must be reachable at that time: plugged in, or on the same Wi‑Fi with **Connect via network** enabled in Xcode › Window › Devices and Simulators.
 
 ## Using Helmetalk
 
