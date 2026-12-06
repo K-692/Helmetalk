@@ -126,7 +126,7 @@ Apps signed with a **free** Apple ID stop opening 7 days after installation, and
 
 ## Privacy
 
-- Voice and control data travel only between nearby phones, encrypted by MultipeerConnectivity.
+- Voice and control data travel only between nearby phones. The link is unencrypted, so connecting and reconnecting are near-instant; a device close by could in principle pick up the audio.
 - The app uses the internet only for YouTube search and playback.
 - No accounts, analytics or tracking.
 

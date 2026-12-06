@@ -158,7 +158,9 @@ final class PeerLink: NSObject, @unchecked Sendable {
         guard let peerID else { return }
         session?.delegate = nil
         session?.disconnect()
-        let s = MCSession(peer: peerID, securityIdentity: nil, encryptionPreference: .required)
+        // Unencrypted (the owner's choice): skipping the DTLS handshake makes connecting and
+        // reconnecting close to instant. Data only travels between nearby phones.
+        let s = MCSession(peer: peerID, securityIdentity: nil, encryptionPreference: .none)
         s.delegate = self
         session = s
     }
