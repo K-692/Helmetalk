@@ -18,6 +18,12 @@
   <img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-8E63F2">
 </p>
 
+<p align="center">
+  <a href="https://github.com/K-692/Helmetalk/releases/latest/download/Helmetalk.apk"><b>⬇️ Download for Android (APK)</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/K-692/Helmetalk/releases">All releases</a>
+</p>
+
 ---
 
 ## Screenshots
@@ -120,13 +126,11 @@ Settings and logs stay on your Mac in `~/Library/Application Support/Helmetalk-I
 
 ### Android
 
-1. Build the APK:
-   ```bash
-   cd android && ./gradlew :app:assembleRelease
-   ```
-   The APK is at `android/app/build/outputs/apk/release/app-release.apk`.
-2. Install it: copy it to the phone and open it (allow **Install unknown apps** for your file manager), or run `adb install app-release.apk`.
+1. **Download** [**Helmetalk.apk**](https://github.com/K-692/Helmetalk/releases/latest/download/Helmetalk.apk) on the phone (latest version, from [Releases](https://github.com/K-692/Helmetalk/releases)).
+2. **Install:** open the downloaded file and allow **Install unknown apps** for your browser or file manager when Android asks. From a computer you can also run `adb install Helmetalk.apk`.
 3. Open Helmetalk, tap **Start**, and allow the microphone, notifications and nearby Bluetooth devices.
+
+To build the APK yourself instead, run `cd android && ./gradlew :app:assembleRelease`; it's written to `android/app/build/outputs/apk/release/app-release.apk`.
 
 Android apps don't expire, so there's no renewal.
 
