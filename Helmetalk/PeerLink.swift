@@ -1,4 +1,5 @@
 import MultipeerConnectivity
+import Network
 
 /// Group link over MultipeerConnectivity (up to 8 phones, every phone talks to every phone).
 ///
@@ -42,6 +43,8 @@ final class PeerLink: NSObject, @unchecked Sendable {
     private var invitedAt: [String: Double] = [:]
     private var lostSince: [String: Double] = [:]
     private var timer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPath: String?
 
     private var session: MCSession? {
         get { lock.lock(); defer { lock.unlock() }; return _session }
@@ -65,10 +68,27 @@ final class PeerLink: NSObject, @unchecked Sendable {
             br.startBrowsingForPeers()
             browser = br
             let t = DispatchSource.makeTimerSource(queue: queue)
-            t.schedule(deadline: .now() + 2, repeating: 3)
+            t.schedule(deadline: .now() + 1, repeating: 1.5)
             t.setEventHandler { [weak self] in self?.reconnectCrew() }
             t.resume()
             timer = t
+            // Wi-Fi, Bluetooth or mobile data switched off/on: discovery stops silently when the
+            // radios change, so restart it (existing connections are left alone).
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { [weak self] path in
+                let sig = "\(path.status)|" + path.availableInterfaces.map { "\($0.type)" }.sorted().joined(separator: ",")
+                self?.queue.async {
+                    guard let self, self.peerID != nil, sig != self.lastPath else { return }
+                    let first = self.lastPath == nil
+                    self.lastPath = sig
+                    if !first {
+                        print("[HT] network changed (\(sig)): restarting discovery")
+                        self.restartDiscovery()
+                    }
+                }
+            }
+            m.start(queue: queue)
+            pathMonitor = m
         }
     }
 
@@ -124,6 +144,7 @@ final class PeerLink: NSObject, @unchecked Sendable {
 
     private func stopAll() {
         timer?.cancel(); timer = nil
+        pathMonitor?.cancel(); pathMonitor = nil; lastPath = nil
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
         session?.delegate = nil
@@ -150,20 +171,47 @@ final class PeerLink: NSObject, @unchecked Sendable {
         guard let s = session, let browser, let found = nearby[id], !isConnected(id),
               s.connectedPeers.count < Self.maxPeers else { return }
         let now = Clock.now()
-        if !force, let t = invitedAt[id], now - t < 12 { return }   // an invitation is still pending
+        if !force, let t = invitedAt[id], now - t < 6 { return }   // an invitation is still pending
         invitedAt[id] = now
         let context = try? JSONEncoder().encode(Array(crew.union([myID])))
-        browser.invitePeer(found.peer, to: s, withContext: context, timeout: 10)
+        browser.invitePeer(found.peer, to: s, withContext: context, timeout: 6)
     }
 
-    /// Crew members in range but not connected get invited again (they drifted out and back).
+    /// Crew members in range but not connected get invited again, every few seconds,
+    /// until they're back. The smaller id invites first; after 4 s both phones try.
     private func reconnectCrew() {
         let now = Clock.now()
-        for id in crew where nearby[id] != nil && !isConnected(id) {
-            let since = lostSince[id] ?? now
+        for id in crew where !isConnected(id) {
             if lostSince[id] == nil { lostSince[id] = now }
-            // Smaller id invites; the other phone helps if nothing happened for a while.
-            if myID < id || now - since > 15 { invite(id) }
+            guard nearby[id] != nil else { continue }
+            if myID < id || now - (lostSince[id] ?? now) > 4 { invite(id) }
+        }
+        // Not seen for a while: refresh discovery (iOS doesn't always report a peer again).
+        // Someone in the group is missing for a while: refresh discovery on both sides of the
+        // radio (iOS doesn't always report a peer again after radios or range changed).
+        if crew.contains(where: { !isConnected($0) && now - (lostSince[$0] ?? now) > 6 }),
+           now - lastBrowseRestart > 8 {
+            restartDiscovery()
+        }
+    }
+
+    private var lastBrowseRestart: Double = 0
+
+    private func restartDiscovery() {
+        lastBrowseRestart = Clock.now()
+        advertiser?.stopAdvertisingPeer()
+        advertiser?.startAdvertisingPeer()
+        browser?.stopBrowsingForPeers()
+        browser?.startBrowsingForPeers()
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.reconnectCrew() }
+    }
+
+    /// The heartbeat says this rider stopped answering: drop the dead link now
+    /// instead of waiting ~30 s for iOS to notice, so reconnecting starts at once.
+    func drop(_ id: String) {
+        queue.async { [self] in
+            guard let s = session, let peer = s.connectedPeers.first(where: { $0.displayName == id }) else { return }
+            s.cancelConnectPeer(peer)
         }
     }
 
@@ -203,7 +251,16 @@ extension PeerLink: MCNearbyServiceAdvertiserDelegate {
     func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peer: MCPeerID,
                     withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         queue.async { [self] in
-            guard let s = session, s.connectedPeers.count < Self.maxPeers else { invitationHandler(false, nil); return }
+            guard var s = session else { invitationHandler(false, nil); return }
+            // They think we're disconnected while we still list them: our side is stale.
+            // With just the two of us, start a clean session so the invite can't fail.
+            if s.connectedPeers.contains(where: { $0.displayName == peer.displayName }), s.connectedPeers.count == 1 {
+                onConnection?(peer.displayName, false)
+                newSession()
+                guard let fresh = session else { invitationHandler(false, nil); return }
+                s = fresh
+            }
+            guard s.connectedPeers.count < Self.maxPeers else { invitationHandler(false, nil); return }
             // Someone picked us in their lobby (or is re-inviting their crew): join, and learn their crew.
             let theirs = context.flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? [peer.displayName]
             let grown = crew.union(theirs).union([peer.displayName]).subtracting([myID])
@@ -235,6 +292,11 @@ extension PeerLink: MCSessionDelegate {
                 onConnection?(id, false)
                 // A session nobody is left in can get stuck; start clean for the next invite.
                 if session.connectedPeers.isEmpty { newSession() }
+                // Reconnect right away (and again every 1.5 s) instead of waiting.
+                if crew.contains(id) {
+                    lostSince[id] = Clock.now()
+                    queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.reconnectCrew() }
+                }
             default:
                 break
             }

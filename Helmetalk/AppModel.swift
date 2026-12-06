@@ -69,6 +69,7 @@ final class AppModel {
     let audio = AudioEngine()
     @ObservationIgnored let youtube = YouTubePlayer()
     @ObservationIgnored private var peers: [String: PeerClock] = [:]
+    @ObservationIgnored private var lastDrop: [String: Double] = [:]
     @ObservationIgnored private var requested: Set<String> = []
     @ObservationIgnored private var lastResync: Double = 0
     @ObservationIgnored private var ticks = 0
@@ -680,6 +681,13 @@ final class AppModel {
         for r in crew {
             guard connectedIDs.contains(r.id), let p = peers[r.id] else { s[r.id] = .poor; continue }
             let age = now - p.lastSeen
+            // No answer to 6 pings in a row: the link is dead even if iOS hasn't said so yet.
+            // Drop it now so reconnecting starts immediately.
+            if age > 6, now - (lastDrop[r.id] ?? 0) > 6 {
+                lastDrop[r.id] = now
+                print("[HT] \(r.id.prefix(4)) silent for \(Int(age)) s, reconnecting")
+                link.drop(r.id)
+            }
             let rtt = p.samples.suffix(3).map(\.rtt).min() ?? 1
             s[r.id] = age < 3 && rtt < 0.1 ? .good : age < 6 && rtt < 0.4 ? .fair : .poor
         }
