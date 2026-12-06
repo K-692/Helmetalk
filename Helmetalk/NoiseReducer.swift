@@ -4,11 +4,23 @@ import Accelerate
 ///
 /// 16 kHz mono, 10 ms in → 10 ms out (adds 10 ms of delay):
 /// 1. High-pass at 150 Hz: wind rumble and engine drone live mostly below speech.
-/// 2. Spectral noise suppression: a 20 ms FFT with 50 % overlap. Background noise is
-///    learned continuously from the quietest moments in each frequency band, and each
-///    band is turned down by how much of it is noise (decision-directed Wiener filter).
-///    Bands are never cut below -18 dB, so the voice stays natural and nothing "warbles".
+/// 2. RNNoise (Xiph.Org, BSD-3): a small recurrent neural network (~90k weights, about 1 %
+///    of one CPU core) trained to keep speech and remove everything else. It runs at 48 kHz,
+///    so each 10 ms frame is upsampled ×3, cleaned, and taken back to 16 kHz.
+///    `useModel = false` falls back to a classic spectral (Wiener) noise filter.
 final class NoiseReducer {
+    var useModel = true
+    private let rnn: OpaquePointer? = rnnoise_create(nil)
+    private var up = [Float](repeating: 0, count: 480)
+    private var cleaned = [Float](repeating: 0, count: 480)
+    private var last: Float = 0
+    // Clap catcher: between words, a sudden jump far above the background (clap, knock,
+    // helmet tap, horn blip) is held to at most about +10 dB over it, sample by sample, before the
+    // model sees it. While someone is talking it stays out of the way.
+    private var fastEnv: Float = 0
+    private var slowEnv: Float = 0
+    private var clampGain: Float = 1
+    private var speechAvg: Float = 0        // recent speech probability from the model
     static let hop = 160                       // 10 ms
     private static let size = 320              // 20 ms window
     private static let bins = size / 2 + 1     // 161 bands of 50 Hz
@@ -53,6 +65,7 @@ final class NoiseReducer {
     }
 
     deinit {
+        if let rnn { rnnoise_destroy(rnn) }
         vDSP_DFT_DestroySetup(fwd)
         vDSP_DFT_DestroySetup(inv)
     }
@@ -68,6 +81,11 @@ final class NoiseReducer {
             z1 = b1 * v - a1 * y + z2
             z2 = b2 * v - a2 * y
             x[i] = y
+        }
+
+        if useModel, let rnn {
+            denoiseWithModel(rnn, x)
+            return
         }
 
         // 2. Slide the 20 ms window and transform.
@@ -105,5 +123,31 @@ final class NoiseReducer {
         let scale = 1 / Float(n)
         for i in 0..<h { x[i] = overlap[i] + re[i] * scale * window[i] }
         for i in 0..<h { overlap[i] = re[h + i] * scale * window[h + i] }
+    }
+
+    /// 16 kHz → 48 kHz (linear), RNNoise, → 16 kHz (every 3rd sample, which puts the
+    /// original sample positions back). RNNoise works on 16-bit-scaled floats.
+    private func denoiseWithModel(_ rnn: OpaquePointer, _ x: UnsafeMutablePointer<Float>) {
+        let h = Self.hop
+        let talking = speechAvg > 0.5
+        for i in 0..<h {
+            let m = abs(x[i])
+            fastEnv = m > fastEnv ? m : fastEnv * 0.95                   // instant attack, ~1 ms release
+            slowEnv += (m - slowEnv) * (m > slowEnv ? 0.0012 : 0.0004)   // ~50 ms up, ~150 ms down
+            var want: Float = 1
+            if !talking, fastEnv > 3 * slowEnv + 0.003 { want = (3 * slowEnv + 0.003) / fastEnv }
+            clampGain = want < clampGain ? want : clampGain + (want - clampGain) * 0.003   // ~20 ms recovery
+            x[i] *= clampGain
+        }
+        for i in 0..<h {
+            let a = i == 0 ? last : x[i - 1], b = x[i]
+            up[3 * i] = (a + (b - a) / 3) * 32768
+            up[3 * i + 1] = (a + 2 * (b - a) / 3) * 32768
+            up[3 * i + 2] = b * 32768
+        }
+        last = x[h - 1]
+        let speech = rnnoise_process_frame(rnn, &cleaned, up)
+        speechAvg += (speech - speechAvg) * (speech > speechAvg ? 0.5 : 0.1)   // quick to rise, ~100 ms to fall
+        for i in 0..<h { x[i] = cleaned[3 * i + 2] / 32768 }
     }
 }

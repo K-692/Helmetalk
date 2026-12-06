@@ -315,6 +315,7 @@ final class AudioEngine: @unchecked Sendable {
         guard let player else { return nil }
         let v = VoiceStream(player: player)
         streams[rider] = v
+        print("[HT] voice: first packet from \(rider.prefix(4)) at \(String(format: "%.2f", Clock.now()))")
         return v
     }
 

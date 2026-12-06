@@ -176,6 +176,7 @@ final class PeerLink: NSObject, @unchecked Sendable {
         if !force, let t = invitedAt[id], now - t < 6 { return }   // an invitation is still pending
         invitedAt[id] = now
         let context = try? JSONEncoder().encode(Array(crew.union([myID])))
+        print("[HT] invite \(id.prefix(4)) at \(String(format: "%.2f", Clock.now()))")
         browser.invitePeer(found.peer, to: s, withContext: context, timeout: 6)
     }
 
@@ -226,6 +227,7 @@ extension PeerLink: MCNearbyServiceBrowserDelegate {
     func browser(_ browser: MCNearbyServiceBrowser, foundPeer peer: MCPeerID, withDiscoveryInfo info: [String: String]?) {
         queue.async { [self] in
             guard browser === self.browser, let id = info?["id"], id != myID else { return }
+            if nearby[id] == nil { print("[HT] found \(id.prefix(4)) at \(String(format: "%.2f", Clock.now()))") }
             nearby[id] = (peer, Nearby(id: id, name: info?["n"] ?? "Rider", emoji: info?["e"] ?? "🙂"))
             publishNearby()
             if crew.contains(id), myID < id { invite(id) }
@@ -285,6 +287,8 @@ extension PeerLink: MCSessionDelegate {
             guard session === self.session else { return }
             let id = peerID.displayName
             switch state {
+            case .connecting:
+                print("[HT] connecting \(id.prefix(4)) at \(String(format: "%.2f", Clock.now()))")
             case .connected:
                 invitedAt[id] = nil
                 lostSince[id] = nil

@@ -35,7 +35,7 @@
 - **Group intercom, offline:** up to 8 riders talk over a direct Wi‑Fi/Bluetooth mesh (Apple MultipeerConnectivity). Voice never touches the internet.
 - **Low latency voice:** 10 ms packets, an adaptive jitter buffer per rider, and echo cancellation when the phone speaker is used.
 - **Clear, never-distorted mic:** automatic gain lifts quiet speech and caps peaks before they can clip.
-- **Noise reduction:** wind, engine and road noise are removed from your mic before anyone hears it (high-pass filter plus spectral noise suppression, about 16 dB quieter between words). It adds 10 ms and can be switched off.
+- **Noise reduction:** wind, engine and road noise are removed from your mic before anyone hears it, using [RNNoise](https://github.com/xiph/rnnoise) (a small on-device neural network, BSD-3) after a 150 Hz wind filter. Between words, sudden sounds like claps or helmet knocks are flattened too. It adds 10 ms and can be switched off.
 - **Lobby:** press **Start** and everyone nearby who also pressed Start appears. Pick riders, or **Select all**, then **Connect**.
 - **Stays connected:** riders who drift out of range rejoin the same group automatically when they're close again.
 - **Live rider row:** each rider's emoji with a green / yellow / red link-quality dot.
@@ -99,7 +99,7 @@ First time only, sign in to **Xcode › Settings › Accounts** with your Apple 
 | [`PeerLink.swift`](Helmetalk/PeerLink.swift) | Discovery, lobby, group (crew) membership, invitations and automatic rejoin. Every phone advertises and browses; the smaller id re-invites so invitations never cross. |
 | [`AudioEngine.swift`](Helmetalk/AudioEngine.swift) | One `AVAudioEngine`: low-latency mic capture (sink node) → automatic gain → 16 kHz µ-law, 10 ms frames. A jitter buffer and player per rider, a music player node, and recovery from route changes and interruptions. |
 | [`AppModel.swift`](Helmetalk/AppModel.swift) | Riders, link quality, per-rider clock offsets (min-RTT pings) and the shared `PlaybackState`. The newest change wins and is relayed through the group. |
-| [`NoiseReducer.swift`](Helmetalk/NoiseReducer.swift) | Mic clean-up at 16 kHz: 150 Hz high-pass for wind, then a 20 ms FFT Wiener filter that tracks the background noise in each band. |
+| [`NoiseReducer.swift`](Helmetalk/NoiseReducer.swift) | Mic clean-up: 150 Hz high-pass for wind, a clap/knock limiter between words, then RNNoise (bundled C library in `Helmetalk/RNNoise`, BSD-3) at 48 kHz. A spectral Wiener filter remains as a fallback. |
 | [`Wire.swift`](Helmetalk/Wire.swift) | Packet framing, playback state and the µ-law codec. |
 | [`Library.swift`](Helmetalk/Library.swift) | Songs: audio files in the app's Documents folder (visible in the Files app). |
 | [`ContentView.swift`](Helmetalk/ContentView.swift) | SwiftUI interface: ride screen, lobby, songs & queue, profile. |
@@ -126,4 +126,4 @@ Issues and pull requests are welcome. Please keep the app simple, lightweight an
 
 ## License
 
-Released under the [Apache License 2.0](LICENSE).
+Released under the [Apache License 2.0](LICENSE). Bundles [RNNoise](https://github.com/xiph/rnnoise) © Xiph.Org Foundation and contributors, under the BSD-3-Clause licence ([text](Helmetalk/RNNoise/LICENSE-RNNoise.txt)).

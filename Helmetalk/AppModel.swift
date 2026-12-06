@@ -403,6 +403,7 @@ final class AppModel {
 
     private func linkChanged(_ id: String, up: Bool) {
         guard active else { return }
+        print("[HT] link \(id.prefix(4)) \(up ? "connected" : "disconnected") at \(String(format: "%.2f", Clock.now()))")
         if up {
             connectedIDs.insert(id)
             peers[id] = PeerClock(lastSeen: Clock.now())
