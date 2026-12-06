@@ -1,5 +1,4 @@
 import SwiftUI
-import MediaPlayer
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -125,19 +124,10 @@ struct ContentView: View {
 
     private var nowPlaying: some View {
         VStack(spacing: 12) {
-            if model.isYouTube {
-                // Kept small: YouTube only plays while its player is on screen.
-                YouTubeView(player: model.youtube)
-                    .frame(width: 128, height: 72)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            } else {
-                Image("Logo").resizable().scaledToFit().frame(maxHeight: 110)
-                    .accessibilityHidden(true)
-            }
+            Image("Logo").resizable().scaledToFit().frame(maxHeight: 110)
+                .accessibilityHidden(true)
 
-            Text(model.title ?? (model.songs.isEmpty ? "Tap Search & queue to find a song" : "Nothing playing"))
+            Text(model.title ?? (model.songs.isEmpty ? "Tap Songs & queue to add your music" : "Nothing playing"))
                 .font(.title3.bold())
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
@@ -187,7 +177,7 @@ struct ContentView: View {
             }
 
             Button { showSongs = true } label: {
-                Label("Search & queue", systemImage: "magnifyingglass")
+                Label("Songs & queue", systemImage: "music.note.list")
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 18).padding(.vertical, 8)
                     .background(Theme.violet.opacity(0.18), in: Capsule())
@@ -202,15 +192,7 @@ struct ContentView: View {
         @Bindable var model = model
         return VStack(spacing: 14) {
             slider("Rider volume", icon: "person.wave.2.fill", value: $model.voiceVolume)
-            if model.isYouTube {
-                // iOS doesn't let apps set YouTube's own volume, so this is the phone's media volume.
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Music volume", systemImage: "music.note").font(.subheadline).foregroundStyle(Theme.secondary)
-                    SystemVolumeSlider().frame(height: 34)
-                }
-            } else {
-                slider("Music volume", icon: "music.note", value: $model.musicVolume)
-            }
+            slider("Music volume", icon: "music.note", value: $model.musicVolume)
         }
         .padding()
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 20))
@@ -272,34 +254,33 @@ struct ContentView: View {
     }
 }
 
-/// Search YouTube, play now / play next / add to queue, edit the shared queue.
+/// Songs on this iPhone: play now / play next / add to queue, and edit the shared queue.
 private struct SongsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
-    @State private var results: [SearchResult] = []
-    @State private var searching = false
-    @State private var searchError: String?
     @State private var toast: String?
     @State private var importing = false
 
-    private var showingResults: Bool { !query.isEmpty && (searching || searchError != nil || !results.isEmpty) }
+    private var filtered: [Song] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        return q.isEmpty ? model.songs : model.songs.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                if showingResults { resultsSection } else { queueSection; songsSection; localSection; offlineSection }
+                if query.isEmpty { queueSection }
+                songsSection
+                addSection
             }
             .scrollContentBackground(.hidden)
             .background(Theme.background)
-            .navigationTitle("Music")
+            .navigationTitle("Songs")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Search songs, artists")
-            .onSubmit(of: .search) { Task { await runSearch() } }
-            .onChange(of: query) { _, q in if q.isEmpty { results = []; searchError = nil } }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find a song")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { if !showingResults && !model.queue.isEmpty { EditButton() } }
+                ToolbarItem(placement: .topBarLeading) { if query.isEmpty && !model.queue.isEmpty { EditButton() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .overlay(alignment: .bottom) {
@@ -313,7 +294,7 @@ private struct SongsSheet: View {
                 }
             }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-                if case .success(let urls) = result { model.importFiles(urls) }
+                if case .success(let urls) = result { model.importFiles(urls); show("Added") }
             }
         }
         .tint(Theme.violet)
@@ -322,29 +303,13 @@ private struct SongsSheet: View {
 
     // MARK: Sections
 
-    private var resultsSection: some View {
-        Section {
-            if searching {
-                HStack { ProgressView(); Text("Searching…").foregroundStyle(Theme.secondary) }
-            } else if let searchError {
-                Text(searchError).foregroundStyle(Theme.violetLight)
-            }
-            ForEach(results) { r in
-                SongRow(title: r.title, subtitle: r.channel, thumbnail: r.thumbnail,
-                        playing: model.state.track == r.song.id) {
-                    model.playNow(r.song); dismiss()
-                } actions: { songMenu(r.song) }
-            }
-        } header: { Text("Results") }
-    }
-
     private var queueSection: some View {
         Section {
             if let title = model.title {
-                SongRow(title: title, subtitle: "Now playing", thumbnail: nil, playing: true) {} actions: { EmptyView() }
+                SongRow(title: title, subtitle: "Now playing", playing: true) {} actions: { EmptyView() }
             }
             ForEach(model.queue) { song in
-                SongRow(title: song.title, subtitle: song.artist, thumbnail: nil, playing: false) {
+                SongRow(title: song.title, subtitle: nil, playing: false) {
                     model.playNow(song); dismiss()
                 } actions: { EmptyView() }
             }
@@ -353,54 +318,38 @@ private struct SongsSheet: View {
         } header: {
             Text("Up next")
         } footer: {
-            if model.queue.isEmpty { Text("Search above, then tap ⋯ › Add to queue. Both riders share this queue.") }
+            if model.queue.isEmpty { Text("Tap ⋯ on a song › Add to queue. Everyone in the group shares this queue.") }
         }
     }
 
     private var songsSection: some View {
         Section {
-            ForEach(model.state.recent) { song in
-                SongRow(title: song.title, subtitle: song.artist,
-                        thumbnail: nil, playing: model.state.track == song.id) {
+            ForEach(filtered) { song in
+                SongRow(title: song.title, subtitle: nil, playing: model.state.track == song.id) {
                     model.playNow(song); dismiss()
                 } actions: { songMenu(song) }
                 .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) { model.remove(song) } label: { Label("Remove", systemImage: "trash") }
+                    Button(role: .destructive) { model.remove(song) } label: { Label("Delete", systemImage: "trash") }
                 }
             }
         } header: {
-            Text("Recently played")
+            Text("On this iPhone")
         } footer: {
-            Text(model.state.recent.isEmpty ? "Songs you play or queue appear here."
-                 : "Shared with your rider. Swipe left to remove a song for both of you.")
+            if model.songs.isEmpty {
+                Text("No songs yet. Add audio files below, or copy them into Helmetalk with the Files app or Finder.")
+            } else if filtered.isEmpty {
+                Text("No song matches “\(query)”.")
+            }
         }
     }
 
-    private var localSongs: [Song] { model.songs.filter { $0.videoID == nil } }
-
-    @ViewBuilder private var localSection: some View {
-        if !localSongs.isEmpty {
-            Section {
-                ForEach(localSongs) { song in
-                    SongRow(title: song.title, subtitle: "On this iPhone", thumbnail: nil,
-                            playing: model.state.track == song.id) {
-                        model.playNow(song); dismiss()
-                    } actions: { songMenu(song) }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) { model.remove(song) } label: { Label("Remove", systemImage: "trash") }
-                    }
-                }
-            } header: { Text("Audio files") }
-        }
-    }
-
-    private var offlineSection: some View {
+    private var addSection: some View {
         Section {
             Button { importing = true } label: {
-                Label("Add audio files from this iPhone", systemImage: "folder")
+                Label("Add songs from Files", systemImage: "plus.circle.fill")
             }
         } footer: {
-            Text("Audio files keep playing when Helmetalk is in the background, for example while you navigate. YouTube songs only play while Helmetalk is on screen.")
+            Text("Songs play with the screen off and in the background, for example while you navigate. When you play a song, riders who don't have it receive it automatically.")
         }
     }
 
@@ -409,32 +358,12 @@ private struct SongsSheet: View {
             Button { model.playNow(song); dismiss() } label: { Label("Play now", systemImage: "play.fill") }
             Button { model.playNext(song); show("Playing next") } label: { Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") }
             Button { model.addToQueue(song); show("Added to queue") } label: { Label("Add to queue", systemImage: "text.badge.plus") }
+            Button(role: .destructive) { model.remove(song) } label: { Label("Delete from this iPhone", systemImage: "trash") }
         } label: {
             Image(systemName: "ellipsis.circle").font(.title3).foregroundStyle(Theme.violet)
                 .frame(width: 36, height: 36)
         }
         .buttonStyle(.borderless)
-    }
-
-    // MARK: Actions
-
-    private func runSearch() async {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        searching = true; searchError = nil; results = []
-        defer { searching = false }
-        // A pasted link still works.
-        if q.contains("/"), let id = YouTubeLink.videoID(from: q) {
-            let title = await YouTubeLink.title(for: id) ?? "YouTube song"
-            results = [SearchResult(id: id, title: title, channel: "", thumbnail: nil)]
-            return
-        }
-        do {
-            results = try await YouTubeSearch.search(q)
-            if results.isEmpty { searchError = "No songs found." }
-        } catch {
-            searchError = error.localizedDescription
-        }
     }
 
     private func show(_ text: String) {
@@ -446,23 +375,15 @@ private struct SongsSheet: View {
 private struct SongRow<Actions: View>: View {
     let title: String
     let subtitle: String?
-    let thumbnail: URL?
     let playing: Bool
     let onTap: () -> Void
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
         HStack(spacing: 12) {
-            Group {
-                if let thumbnail {
-                    AsyncImage(url: thumbnail) { $0.resizable().scaledToFill() } placeholder: { Theme.card }
-                } else {
-                    Image(systemName: playing ? "speaker.wave.2.fill" : "music.note")
-                        .foregroundStyle(Theme.violet)
-                }
-            }
-            .frame(width: thumbnail == nil ? 28 : 64, height: thumbnail == nil ? 28 : 36)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            Image(systemName: playing ? "speaker.wave.2.fill" : "music.note")
+                .foregroundStyle(Theme.violet)
+                .frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).lineLimit(2).foregroundStyle(playing ? Theme.violetLight : Theme.text)
                 if let subtitle, !subtitle.isEmpty {
@@ -475,16 +396,6 @@ private struct SongRow<Actions: View>: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
     }
-}
-
-/// The system volume slider (the only supported way to change media volume from an app).
-private struct SystemVolumeSlider: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView(frame: .zero)
-        view.tintColor = UIColor(Theme.violet)
-        return view
-    }
-    func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
 /// Drag or tap to jump; the jump is sent once, when the finger lifts.

@@ -10,7 +10,6 @@
 #   ./Install\ Helmetalk.command --auto-off stop automatic renewal
 #   ./Install\ Helmetalk.command --status   show devices and expiry
 #   ONLY_DEVICE=Sanghita ./Install\ Helmetalk.command   install on matching phones only
-#   ./Install\ Helmetalk.command --youtube-key   set the YouTube API key used for song search
 
 set -uo pipefail
 
@@ -91,18 +90,9 @@ if ! "$XB" -showsdks 2>/dev/null | grep -q iphoneos; then
 fi
 
 # ── Team and bundle id ──────────────────────────────────────────────────────
-TEAM_ID=""; BUNDLE_ID=""; YOUTUBE_API_KEY=""
+TEAM_ID=""; BUNDLE_ID=""
 [[ -f "$CONFIG" ]] && source "$CONFIG"
 
-# Song search uses the YouTube Data API. The key stays on this Mac, never in git.
-if [[ "$MODE" == "--youtube-key" ]] || { ! $AUTO && [[ -z "$YOUTUBE_API_KEY" && ! -f "$STATE/youtube-key-skipped" ]]; }; then
-    say "Song search needs a YouTube Data API key (free, from console.cloud.google.com)."
-    read -r -s -p "Paste it here (input hidden), or press Return to skip: " key || key=""; echo
-    if [[ "$key" =~ ^[A-Za-z0-9_-]{30,60}$ ]]; then YOUTUBE_API_KEY="$key"; ok "Key saved."
-    elif [[ -n "$key" ]]; then warn "That doesn't look like an API key; skipped."
-    else touch "$STATE/youtube-key-skipped"; fi
-    MODE=install
-fi
 
 find_team() {
     # 1) Teams Xcode knows from Settings › Accounts (personal/free team preferred)
@@ -138,7 +128,7 @@ if [[ -z "$TEAM_ID" ]]; then
 fi
 # Free accounts need a bundle id unique to the team.
 [[ -z "$BUNDLE_ID" ]] && BUNDLE_ID="com.helmetalk.$(echo "$TEAM_ID" | tr 'A-Z' 'a-z')"
-( umask 077; printf 'TEAM_ID=%q\nBUNDLE_ID=%q\nYOUTUBE_API_KEY=%q\n' "$TEAM_ID" "$BUNDLE_ID" "$YOUTUBE_API_KEY" > "$CONFIG" )
+( umask 077; printf 'TEAM_ID=%q\nBUNDLE_ID=%q\n' "$TEAM_ID" "$BUNDLE_ID" > "$CONFIG" )
 
 # ── Devices ─────────────────────────────────────────────────────────────────
 JSON="$(mktemp -t helmetalk)"; trap 'rm -f "$JSON"' EXIT
@@ -237,7 +227,7 @@ sign_with_profile() {
     local profile="$1" ent="$STATE/entitlements.plist" ident
     "$XB" -project "$ROOT/Helmetalk.xcodeproj" -scheme Helmetalk -configuration Release \
         -destination generic/platform=iOS -derivedDataPath "$BUILD" \
-        PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CODE_SIGNING_ALLOWED=NO YOUTUBE_API_KEY="$YOUTUBE_API_KEY" \
+        PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CODE_SIGNING_ALLOWED=NO \
         build >> "$STATE/build.log" 2>&1 || return 1
     cp "$profile" "$APP/embedded.mobileprovision" || return 1
     security cms -D -i "$profile" | plutil -extract Entitlements xml1 -o "$ent" - || return 1
@@ -255,7 +245,6 @@ if ! "$XB" -project "$ROOT/Helmetalk.xcodeproj" -scheme Helmetalk -configuration
         "${DEST_ARGS[@]}" -derivedDataPath "$BUILD" \
         -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
         DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CODE_SIGN_STYLE=Automatic \
-        YOUTUBE_API_KEY="$YOUTUBE_API_KEY" \
         build > "$STATE/build.log" 2>&1; then
     restore_profiles
     if grep -qE "No Accounts|missing Xcode-Username|session has expired|sign in" "$STATE/build.log"; then

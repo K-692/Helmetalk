@@ -25,12 +25,10 @@
   &nbsp;
   <img src="docs/screenshots/lobby.png" alt="Lobby" width="200">
   &nbsp;
-  <img src="docs/screenshots/search.png" alt="Search and queue" width="200">
-  &nbsp;
   <img src="docs/screenshots/profile.png" alt="Profile" width="200">
 </p>
 
-<p align="center"><sub>Ride screen · Lobby · Search &amp; queue · Emoji profile</sub></p>
+<p align="center"><sub>Ride screen · Lobby · Emoji profile</sub></p>
 
 ## Features
 
@@ -40,10 +38,9 @@
 - **Lobby:** press **Start** and everyone nearby who also pressed Start appears. Pick riders, or **Select all**, then **Connect**.
 - **Stays connected:** riders who drift out of range rejoin the same group automatically when they're close again.
 - **Live rider row:** each rider's emoji with a green / yellow / red link-quality dot.
-- **Shared music, in sync:** search YouTube, **Play now / Play next / Add to queue**. Anyone can play, pause, skip, jump ±10 s or drag the progress bar, and every phone follows instantly. The newest action always wins.
-- **Your own audio files:** play songs stored on your iPhone. Riders who don't have the file receive it automatically. Files keep playing in the background, for example while you navigate.
-- **Separate volumes:** rider voice and music have their own sliders, and the voice stays steady when you turn music down.
-- **Shared "Recently played":** stored as links only; any rider can remove a song for everyone.
+- **Shared music, in sync:** play songs stored on any rider's iPhone with **Play now / Play next / Add to queue**. Riders who don't have a song receive the file automatically. Anyone can play, pause, skip, jump ±10 s or drag the progress bar, and every phone follows instantly. The newest action always wins.
+- **Screen off, any app on top:** music, voice and the connection keep running with the screen locked or while you navigate.
+- **Separate volumes:** rider voice and music have their own sliders.
 - **Emoji profiles:** pick any emoji as your picture; it shows on every rider's phone.
 - **One Start/Stop switch:** Stop closes the mic, the connection, the music and all background work.
 
@@ -52,7 +49,7 @@
 - iPhone with iOS 17 or later (2 to 8 phones per group).
 - A Mac with Xcode 16 or later.
 - An Apple ID to sign the app (a free one works; see [Signing](#signing-and-the-7-day-limit)).
-- Optional: a YouTube Data API v3 key for song search.
+- Your own songs as audio files (MP3, M4A, AAC, WAV, AIFF, CAF, FLAC).
 
 ## Getting started
 
@@ -60,9 +57,8 @@
 
 1. Clone the repository and open `Helmetalk.xcodeproj`.
 2. Select the **Helmetalk** target › **Signing & Capabilities**, choose your team and set a unique **Bundle Identifier** (for example `com.yourname.helmetalk`).
-3. *(Optional, for YouTube search)* set the build setting `YOUTUBE_API_KEY` to your key ([how to get one](#youtube-search-key)). Don't commit it.
-4. Plug in your iPhone, select it as the run destination and press **Run**.
-5. On the iPhone, enable **Settings › Privacy & Security › Developer Mode**. After the first install, trust your developer profile in **Settings › General › VPN & Device Management**.
+3. Plug in your iPhone, select it as the run destination and press **Run**.
+4. On the iPhone, enable **Settings › Privacy & Security › Developer Mode**. After the first install, trust your developer profile in **Settings › General › VPN & Device Management**.
 
 ### Option B: one-click installer (macOS)
 
@@ -72,19 +68,10 @@ Double-click **`Install Helmetalk.command`**. It builds the app and installs it 
 |---|---|
 | `./Install\ Helmetalk.command` | Build and install on all connected iPhones |
 | `ONLY_DEVICE="Name" ./Install\ Helmetalk.command` | Install only on phones whose name matches |
-| `--youtube-key` | Save your YouTube API key (kept on the Mac, outside git) |
 | `--auto-on` / `--auto-off` | Daily automatic re-signing at 20:00 (free Apple IDs) |
 | `--status` | Show devices and days left before re-signing |
 
 First time only, sign in to **Xcode › Settings › Accounts** with your Apple ID. The installer detects your team, picks a unique bundle ID, and guides you through the rest. Settings and logs are kept in `~/Library/Application Support/Helmetalk-Installer/`.
-
-### YouTube search key
-
-1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable **YouTube Data API v3**.
-2. Under **Credentials**, create an **API key**. Restrict it to iOS apps and your bundle identifier.
-3. Add the key to the `YOUTUBE_API_KEY` build setting, or run `./Install\ Helmetalk.command --youtube-key`.
-
-The free quota allows about 100 searches a day. Without a key, everything else (intercom, audio files, pasted YouTube links) still works.
 
 ## Using Helmetalk
 
@@ -94,11 +81,9 @@ The free quota allows about 100 searches a day. Without a key, everything else (
    - 🟡 Weak link.
    - 🔴 Out of range (reconnects automatically).
 3. **Talk**: just speak. Use **Mute mic** when needed, and the **Rider volume** slider for everyone's voice.
-4. **Music**: tap **Search & queue**. Tap a result to play it, or use **⋯** for **Play next** / **Add to queue**. Everyone shares the queue and the controls.
+4. **Music**: tap **Songs & queue** › **Add songs from Files** (or copy songs into Helmetalk with the Files app or Finder). Tap a song to play it, or use **⋯** for **Play next** / **Add to queue**. Everyone shares the queue and the controls.
 5. **Profile**: tap your emoji (top right) to set your name and picture.
 6. **Stop**: ends everything. Your group is remembered and reconnects the next time you start.
-
-> **Note:** YouTube songs only play while Helmetalk is on screen, as required by iOS and YouTube's terms. Voice, the connection and audio files keep running in the background.
 
 ## How it works
 
@@ -114,9 +99,8 @@ The free quota allows about 100 searches a day. Without a key, everything else (
 | [`AudioEngine.swift`](Helmetalk/AudioEngine.swift) | One `AVAudioEngine`: low-latency mic capture (sink node) → automatic gain → 16 kHz µ-law, 10 ms frames. A jitter buffer and player per rider, a music player node, and recovery from route changes and interruptions. |
 | [`AppModel.swift`](Helmetalk/AppModel.swift) | Riders, link quality, per-rider clock offsets (min-RTT pings) and the shared `PlaybackState`. The newest change wins and is relayed through the group. |
 | [`Wire.swift`](Helmetalk/Wire.swift) | Packet framing, playback state and the µ-law codec. |
-| [`YouTube.swift`](Helmetalk/YouTube.swift) | Search (YouTube Data API), titles (oEmbed) and the IFrame player in a `WKWebView`. |
-| [`Library.swift`](Helmetalk/Library.swift) | Local audio files in the app's Documents folder. |
-| [`ContentView.swift`](Helmetalk/ContentView.swift) | SwiftUI interface: ride screen, lobby, search & queue, profile. |
+| [`Library.swift`](Helmetalk/Library.swift) | Songs: audio files in the app's Documents folder (visible in the Files app). |
+| [`ContentView.swift`](Helmetalk/ContentView.swift) | SwiftUI interface: ride screen, lobby, songs & queue, profile. |
 
 **Music sync:** every phone holds the same playback state ("song X was at position P at time T") and plays the song itself. Each phone sends times on its own clock; receivers convert them with the clock offset they measured to that rider. Any action (play, pause, jump, next) creates a newer state that every phone applies, so the whole group stays in step without constant re-seeking.
 
@@ -127,7 +111,7 @@ Apps signed with a **free** Apple ID stop opening 7 days after installation, and
 ## Privacy
 
 - Voice and control data travel only between nearby phones. The link is unencrypted, so connecting and reconnecting are near-instant; a device close by could in principle pick up the audio.
-- The app uses the internet only for YouTube search and playback.
+- The app doesn't use the internet at all.
 - No accounts, analytics or tracking.
 
 ## Safety

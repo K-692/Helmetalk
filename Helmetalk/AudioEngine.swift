@@ -19,10 +19,6 @@ final class AudioEngine: @unchecked Sendable {
     private(set) var musicDuration: Double = 0
 
     var voiceVolume: Float = 0.8 { didSet { updateVoiceGain() } }
-    /// While YouTube plays, the Music slider is the phone volume; raise the voice by the
-    /// same amount so the rider's voice stays at the same loudness.
-    var keepVoiceSteady = false { didSet { updateVoiceGain() } }
-    private var systemVolume: Float = 1
     var musicVolume: Float = 0.6 { didSet { musicPlayer?.volume = musicVolume } }
 
     private let voiceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: voiceRate,
@@ -40,7 +36,6 @@ final class AudioEngine: @unchecked Sendable {
     private var sessionObserversInstalled = false
     private var lastBuild: Double = 0
     private var voiceProcessingOn = false
-    private var volumeObservation: NSKeyValueObservation?
     private var tapFormat: (rate: Double, channels: AVAudioChannelCount) = (0, 0)
 
     // Voice receive state (only touched on voiceQueue).
@@ -62,7 +57,7 @@ final class AudioEngine: @unchecked Sendable {
     }
 
     /// Makes sure our audio setup is in place and the engine runs (cheap when all is fine).
-    /// The YouTube web player shares the app's audio session and can switch it to playback-only
+    /// Another part of the app or the system can switch the audio session to playback-only
     /// or deactivate it when a video pauses; that would silence voice and music until fixed.
     func ensureSession() {
         guard enabled else { return }
@@ -116,7 +111,7 @@ final class AudioEngine: @unchecked Sendable {
         nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
             let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             if raw == AVAudioSession.RouteChangeReason.categoryChange.rawValue {
-                self?.ensureSession()   // the YouTube web player changed the audio setup: put ours back
+                self?.ensureSession()   // something changed the audio setup: put ours back
             } else {
                 self?.recover()         // headset connected/disconnected
             }
@@ -128,7 +123,7 @@ final class AudioEngine: @unchecked Sendable {
     }
 
     /// Called on engine configuration changes and after interruptions.
-    /// Restarting is cheap and doesn't disturb other audio (like YouTube); a full
+    /// Restarting is cheap and doesn't disturb other audio (like navigation prompts); a full
     /// rebuild only happens when the mic format really changed (e.g. a headset was connected).
     private func recover() {
         guard enabled else { return }
@@ -180,20 +175,13 @@ final class AudioEngine: @unchecked Sendable {
         let e = AVAudioEngine()
         let input = e.inputNode
         // Echo cancellation is only needed when sound comes out of the phone itself. With a
-        // headset it stays off: better music quality, no ducking, and one shared media volume,
-        // so the phone's volume (and the Music slider) also controls YouTube.
+        // headset it stays off: better music quality and no ducking.
         let vp = wantsVoiceProcessing()
         try? input.setVoiceProcessingEnabled(vp)
         voiceProcessingOn = vp
         #if os(iOS)
         let route = AVAudioSession.sharedInstance().currentRoute
         print("[HT] build vp=\(vp) out=\(route.outputs.map(\.portType.rawValue)) in=\(route.inputs.map(\.portType.rawValue)) io=\(AVAudioSession.sharedInstance().ioBufferDuration)")
-        if volumeObservation == nil {
-            volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) { [weak self] s, _ in
-                let v = s.outputVolume
-                DispatchQueue.main.async { self?.systemVolume = v; self?.updateVoiceGain() }
-            }
-        }
         #endif
         if vp, #available(iOS 17, macOS 14, *) {
             input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
@@ -387,8 +375,7 @@ final class AudioEngine: @unchecked Sendable {
     }
 
     private func updateVoiceGain() {
-        let steady = keepVoiceSteady && !voiceProcessingOn
-        let g = steady ? min(4, voiceVolume / max(systemVolume, 0.05)) : voiceVolume
+        let g = voiceVolume
         voiceQueue.async { self.voiceGain = g }
     }
 

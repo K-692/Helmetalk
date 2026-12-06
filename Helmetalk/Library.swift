@@ -1,5 +1,12 @@
 import Foundation
 
+/// A song: an audio file on the phone. Its id is the file name.
+struct Song: Codable, Hashable, Identifiable {
+    var id: String
+    var title: String
+    var artist: String?
+}
+
 /// Songs live as plain files in the app's Documents folder (also visible in the Files app).
 /// A track's id is its file name.
 enum Library {

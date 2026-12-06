@@ -17,13 +17,11 @@ struct PlaybackState: Codable, Equatable {
     var seq = 0
     var origin = ""
     var queue: [Song] = []
-    /// Recently played YouTube songs (links only), shared by both riders.
-    var recent: [Song] = []
 
     init(track: String? = nil, title: String? = nil, position: Double = 0, anchor: Double = 0, playing: Bool = false,
-         seq: Int = 0, origin: String = "", queue: [Song] = [], recent: [Song] = []) {
+         seq: Int = 0, origin: String = "", queue: [Song] = []) {
         self.track = track; self.title = title; self.position = position; self.anchor = anchor
-        self.playing = playing; self.seq = seq; self.origin = origin; self.queue = queue; self.recent = recent
+        self.playing = playing; self.seq = seq; self.origin = origin; self.queue = queue
     }
 
     init(from decoder: Decoder) throws {
@@ -36,7 +34,6 @@ struct PlaybackState: Codable, Equatable {
         seq = try c.decodeIfPresent(Int.self, forKey: .seq) ?? 0
         origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? ""
         queue = try c.decodeIfPresent([Song].self, forKey: .queue) ?? []
-        recent = try c.decodeIfPresent([Song].self, forKey: .recent) ?? []
     }
 
     func position(at t: Double) -> Double { playing ? position + max(0, t - anchor) : position }
