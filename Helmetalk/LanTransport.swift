@@ -47,6 +47,10 @@ final class LanTransport: @unchecked Sendable {
         var udpPort: UInt16 = 0
         var tcpPort: UInt16 = 0
         var token: UInt32 = 0
+        /// When a UDP datagram last arrived from this rider (or when we joined).
+        var lastUdp = Clock.now()
+        /// When they last sent voice/ping over TCP: they aren't getting our UDP.
+        var theyWantTcp: Double = -100
         var buffer = Data()
         var file: (name: String, size: Int64, url: URL, handle: FileHandle, progress: Progress)?
         init(_ nw: NWConnection, outgoing: Bool) { self.nw = nw; self.outgoing = outgoing }
@@ -103,8 +107,14 @@ final class LanTransport: @unchecked Sendable {
     func send(_ data: Data, to ids: [String], reliable: Bool) {
         queue.async { [self] in
             for id in ids where joined.contains(id) {
+                guard let c = byID[id] else { continue }
                 if reliable {
-                    if let c = byID[id] { sendFrame(c, 0x20, data) }
+                    sendFrame(c, 0x20, data)
+                } else if Clock.now() - c.lastUdp > 3 || Clock.now() - c.theyWantTcp < 3 {
+                    // UDP isn't getting through from them (some hotspots block it): use the TCP link,
+                    // and keep probing UDP with control packets so we switch back when it works.
+                    sendFrame(c, 0x20, data)
+                    if data.first == 2 { sendDatagram(id, data) }
                 } else {
                     sendDatagram(id, data)
                 }
@@ -325,6 +335,7 @@ final class LanTransport: @unchecked Sendable {
             markJoined(id)
             joinCrewMembers()   // their group may include riders we're linked to but haven't joined
         case 0x20:
+            if Self.isUnreliableKind(p) { c.theyWantTcp = Clock.now() }
             if let id = c.id, joined.contains(id) { onData?(id, p) }
         case 0x30:
             let o = obj(p)
@@ -390,6 +401,7 @@ final class LanTransport: @unchecked Sendable {
 
     private func markJoined(_ id: String) {
         guard joined.insert(id).inserted else { return }
+        byID[id]?.lastUdp = Clock.now()
         onConnection?(id, true)
         publishNearby()
     }
@@ -458,8 +470,9 @@ final class LanTransport: @unchecked Sendable {
             if let data, data.count > 6, data[data.startIndex] == 0x48, data[data.startIndex + 1] == 0x54 {
                 let s = data.startIndex
                 let tok = UInt32(data[s + 2]) << 24 | UInt32(data[s + 3]) << 16 | UInt32(data[s + 4]) << 8 | UInt32(data[s + 5])
-                if tok != 0, let (id, _) = self.byID.first(where: { $0.value.token == tok }), self.joined.contains(id) {
-                    self.onData?(id, Data(data.dropFirst(6)))
+                if tok != 0, let (id, c) = self.byID.first(where: { $0.value.token == tok }) {
+                    c.lastUdp = Clock.now()
+                    if self.joined.contains(id) { self.onData?(id, Data(data.dropFirst(6))) }
                 }
             }
             if err == nil { self.readDatagrams(nw) } else { nw.cancel() }
@@ -467,6 +480,15 @@ final class LanTransport: @unchecked Sendable {
     }
 
     // MARK: Helpers
+
+    /// Voice, ping or pong: normally sent over UDP, so seeing one on TCP means our UDP isn't arriving.
+    static func isUnreliableKind(_ p: Data) -> Bool {
+        guard let first = p.first else { return false }
+        if first == 1 { return true }
+        guard first == 2, p.count >= 8 else { return false }
+        let head = String(decoding: p.dropFirst().prefix(9), as: UTF8.self)
+        return head.hasPrefix("{\"ping\"") || head.hasPrefix("{\"pong\"")
+    }
 
     private func stopAll() {
         running = false

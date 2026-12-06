@@ -347,6 +347,7 @@ class Session(
         val trackChanged = s.track != old.track
         state = s
         val now = platform.now()
+        log("apply seq=${s.seq} from=${s.origin.take(4)} playing=${s.playing} preparing=${s.preparing} track=${s.track} force=$force")
         if (!force && s.track != null && !trackChanged && s.playing == old.playing && s.preparing == old.preparing &&
             abs(s.positionAt(now) - old.positionAt(now)) < 0.05) { changed(); return }   // only the queue changed
         lastResync = now

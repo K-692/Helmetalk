@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -85,10 +87,12 @@ fun HelmetalkScreen(ride: Ride, onStart: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Header(ride, onStop = { confirmStop = true }, onProfile = { showProfile = true })
-            Box(Modifier.dimmed(s.active)) { NowPlaying(ride, onSongs = { showSongs = true }) }
-            if (s.active) RidersRow(ride)
-            Spacer(Modifier.weight(1f))
-            Box(Modifier.dimmed(s.active)) { Volumes(ride) }
+            // Scrolls on small screens; the Start / Mute button always stays at the bottom.
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Box(Modifier.dimmed(s.active)) { NowPlaying(ride, onSongs = { showSongs = true }) }
+                if (s.active) RidersRow(ride)
+                Box(Modifier.dimmed(s.active)) { Volumes(ride) }
+            }
             if (s.active) MuteButton(ride) else StartButton(onStart)
         }
 
@@ -110,6 +114,7 @@ private fun Modifier.dimmed(active: Boolean) = this.alpha(if (active) 1f else 0.
 
 @Composable
 private fun Header(ride: Ride, onStop: () -> Unit, onProfile: () -> Unit) {
+    ride.version.intValue   // redraw on every change (these fields aren't Compose state)
     val s = ride.session
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Image(painterResource(R.drawable.logo), null, Modifier.size(width = 40.dp, height = 32.dp))
@@ -140,13 +145,14 @@ private fun Header(ride: Ride, onStop: () -> Unit, onProfile: () -> Unit) {
 
 @Composable
 private fun NowPlaying(ride: Ride, onSongs: () -> Unit) {
+    ride.version.intValue   // redraw on every change (these fields aren't Compose state)
     val s = ride.session
     val enabled = s.active
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Theme.card).padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Image(painterResource(R.drawable.logo), null, Modifier.heightIn(max = 110.dp))
+        Image(painterResource(R.drawable.logo), null, Modifier.heightIn(max = 90.dp))
         Text(s.title ?: if (s.songs.isEmpty()) "Tap Songs & queue to add your music" else "Nothing playing",
             color = Theme.text, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -201,6 +207,7 @@ private fun NowPlaying(ride: Ride, onSongs: () -> Unit) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RidersRow(ride: Ride) {
+    ride.version.intValue   // redraw on every change (these fields aren't Compose state)
     val s = ride.session
     LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         item { RiderBubble(s.riderEmoji, "You", null) }
@@ -252,6 +259,7 @@ fun RiderBubble(emoji: String, name: String, signal: Signal?, modifier: Modifier
 
 @Composable
 private fun Volumes(ride: Ride) {
+    ride.version.intValue   // redraw on every change (these fields aren't Compose state)
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Theme.card).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -300,6 +308,7 @@ private fun StartButton(onStart: () -> Unit) {
 
 @Composable
 private fun MuteButton(ride: Ride) {
+    ride.version.intValue   // redraw on every change (these fields aren't Compose state)
     val muted = ride.muted
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))

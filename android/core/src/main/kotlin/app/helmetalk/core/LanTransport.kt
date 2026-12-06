@@ -113,6 +113,10 @@ class LanTransport(
         var udpPort = 0
         var tcpPort = 0
         var token = 0
+        /** When a UDP datagram last arrived from this rider (or when we joined). */
+        var lastUdp = now()
+        /** When they last sent voice/ping over TCP: they aren't getting our UDP. */
+        var theyWantTcp = -100.0
         val host: String = clean(socket.inetAddress.hostAddress ?: "")
         val writer: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "lan-write").apply { isDaemon = true } }
         var file: FileRx? = null
@@ -159,7 +163,15 @@ class LanTransport(
         for (id in to ?: joined.toList()) {
             if (id !in joined) continue
             val c = byID[id] ?: continue
-            if (reliable) frame(c, WIRE, data) else datagram(c, data)
+            when {
+                reliable -> frame(c, WIRE, data)
+                // UDP isn't getting through from them (some hotspots block it): use the TCP link,
+                // and keep probing UDP with control packets so we switch back when it works.
+                now() - c.lastUdp > 3 || now() - c.theyWantTcp < 3 -> {
+                    frame(c, WIRE, data); if (data.isNotEmpty() && data[0] == Wire.CONTROL) datagram(c, data)
+                }
+                else -> datagram(c, data)
+            }
         }
     }
 
@@ -221,6 +233,7 @@ class LanTransport(
                 val data = buf.copyOfRange(6, p.length)
                 post {
                     val c = byID.values.firstOrNull { it.token == tok } ?: return@post
+                    c.lastUdp = now()
                     val id = c.id ?: return@post
                     if (id in joined) onData?.invoke(id, data)
                 }
@@ -233,7 +246,10 @@ class LanTransport(
     private fun redial() {
         for ((id, a) in known.toMap()) if (byID[id] == null) dial(a.first, a.second)
         if (byID.isEmpty()) {
-            for (g in gateways()) dial(g, TCP_PORT)
+            for (g in gateways()) {
+                val parts = g.split(':')
+                if (parts.size == 2) dial(parts[0], parts[1].toIntOrNull() ?: TCP_PORT) else dial(g, TCP_PORT)
+            }
         }
         publishNearby()
     }
@@ -322,7 +338,11 @@ class LanTransport(
                 markJoined(id)
                 joinCrewMembers()   // their group may include riders we're linked to but haven't joined
             }
-            WIRE -> { val id = c.id ?: return; if (id in joined) onData?.invoke(id, p) }
+            WIRE -> {
+                val id = c.id ?: return
+                if (isUnreliableKind(p)) c.theyWantTcp = now()
+                if (id in joined) onData?.invoke(id, p)
+            }
             FILE_START -> {
                 val m = Json.obj(String(p, Charsets.UTF_8))
                 val n = m["name"].asString() ?: return
@@ -389,6 +409,7 @@ class LanTransport(
 
     private fun markJoined(id: String) {
         if (!joined.add(id)) return
+        byID[id]?.lastUdp = now()
         onConnection?.invoke(id, true)
         publishNearby()
     }
@@ -437,6 +458,15 @@ class LanTransport(
     }
 
     // MARK: Helpers
+
+    /** Voice, ping or pong: normally sent over UDP, so seeing one on TCP means our UDP isn't arriving. */
+    private fun isUnreliableKind(p: ByteArray): Boolean {
+        if (p.isEmpty()) return false
+        if (p[0] == Wire.VOICE) return true
+        if (p[0] != Wire.CONTROL || p.size < 8) return false
+        val head = String(p, 1, minOf(10, p.size - 1), Charsets.UTF_8)
+        return head.startsWith("{\"ping\"") || head.startsWith("{\"pong\"")
+    }
 
     private fun stopAll() {
         running = false

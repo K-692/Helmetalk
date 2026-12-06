@@ -15,20 +15,21 @@ class IPhoneCrossTest {
     @Test fun androidCoreAndIPhoneAppRideTogether() {
         assumeTrue(System.getProperty("ht.ios") == "1")
         val songPath = System.getProperty("ht.song") ?: error("pass -Pht.song")
-        val me = ride.Phone("ANDROID-CROSS-TEST", 47911, 47912, null, gateways = { listOf("127.0.0.1") })
+        val me = ride.Phone("ANDROID-CROSS-TEST", 47811, 47912, null,
+            gateways = { System.getProperty("ht.peer")?.let { listOf(it) } ?: emptyList() })
         try {
             me.platform.on { me.session.startRide() }
-            ride.waitForPublic("iPhone app appears in the lobby", 30.0) { me.platform.on { me.session.nearby.isNotEmpty() } }
+            ride.waitForPublic("iPhone app appears in the lobby", 60.0) { me.platform.on { me.session.nearby.isNotEmpty() } }
             val iphone = me.platform.on { me.session.nearby.first() }
             println("found iPhone rider ${iphone.name} ${iphone.emoji} (${iphone.id.take(8)})")
 
             me.platform.on { me.session.connect(listOf(iphone.id)) }
             ride.waitForPublic("joined", 15.0) { me.platform.on { iphone.id in me.session.connectedIDs } }
             println("joined")
-            ride.waitForPublic("ping/pong over UDP gives a good signal", 15.0) {
-                me.platform.on { me.session.signals[iphone.id] } == Signal.GOOD
+            ride.waitForPublic("pings answered (live signal)", 15.0) {
+                me.platform.on { me.session.signals[iphone.id] } in setOf(Signal.GOOD, Signal.FAIR)
             }
-            println("signal good")
+            println("signal ${me.platform.on { me.session.signals[iphone.id] }}")
             ride.waitForPublic("iPhone's hello updates its name", 10.0) {
                 me.platform.on { me.session.crew.any { it.id == iphone.id && it.name == iphone.name } }
             }

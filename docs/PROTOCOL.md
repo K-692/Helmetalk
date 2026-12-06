@@ -77,7 +77,9 @@ u32 sender token (the `tok` from the sender's HELLO)
 …   one wire packet
 ```
 
-The sender is the rider whose `HELLO` carried that token. Datagrams with an unknown token are ignored. Datagrams are sent to the peer's IP (the address of its TCP connection), on the UDP port from its `HELLO`.
+The sender is the rider whose `HELLO` carried that token. Datagrams with an unknown token are ignored.
+
+**UDP fallback:** if no datagram has arrived from a rider for 3 s, the phone sends that rider's "unreliable" messages (voice, ping, pong) as `WIRE` frames over TCP instead. It does the same while the rider is sending *it* voice, pings or pongs over TCP (their sign that our datagrams aren't arriving), and for 3 s after. It keeps sending control packets over UDP too, so it switches back as soon as datagrams flow again. This keeps voice and sync working on networks that block UDP. Datagrams are sent to the peer's IP (the address of its TCP connection), on the UDP port from its `HELLO`.
 
 ## Wire packets
 
