@@ -193,6 +193,12 @@ struct ContentView: View {
         return VStack(spacing: 14) {
             slider("Rider volume", icon: "person.wave.2.fill", value: $model.voiceVolume)
             slider("Music volume", icon: "music.note", value: $model.musicVolume)
+            Toggle(isOn: $model.noiseReduction) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Label("Noise reduction", systemImage: "wind").font(.subheadline).foregroundStyle(Theme.secondary)
+                    Text("Removes wind and road noise from your mic").font(.caption2).foregroundStyle(Theme.secondary.opacity(0.8))
+                }
+            }
         }
         .padding()
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 20))

@@ -42,6 +42,10 @@ final class AppModel {
     var voiceVolume = UserDefaults.standard.object(forKey: "voiceVolume") as? Double ?? 0.8 {
         didSet { audio.voiceVolume = Float(voiceVolume); UserDefaults.standard.set(voiceVolume, forKey: "voiceVolume") }
     }
+    /// Wind and road noise removed from your mic before the others hear it.
+    var noiseReduction = UserDefaults.standard.object(forKey: "noiseReduction") as? Bool ?? true {
+        didSet { audio.noiseReduction = noiseReduction; UserDefaults.standard.set(noiseReduction, forKey: "noiseReduction") }
+    }
     var musicVolume = UserDefaults.standard.object(forKey: "musicVolume") as? Double ?? 0.6 {
         didSet { audio.musicVolume = Float(musicVolume); UserDefaults.standard.set(musicVolume, forKey: "musicVolume") }
     }
@@ -83,6 +87,7 @@ final class AppModel {
 
         audio.voiceVolume = Float(voiceVolume)
         audio.musicVolume = Float(musicVolume)
+        audio.noiseReduction = noiseReduction
         audio.onMicFrame = { [link] seq, bytes in link.send(Wire.voice(seq: seq, payload: bytes), reliable: false) }
         audio.onRebuilt = { [weak self] in MainActor.assumeIsolated { self?.reapplyLocal() } }
 

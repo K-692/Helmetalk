@@ -14,6 +14,8 @@ final class AudioEngine: @unchecked Sendable {
     var onMicFrame: ((UInt32, [UInt8]) -> Void)?  // audio thread
     var onRebuilt: (() -> Void)?                  // main thread
     var micMuted = false
+    /// Removes wind and road noise from the mic before sending (see NoiseReducer).
+    var noiseReduction = true
 
     private(set) var isRunning = false
     private(set) var musicDuration: Double = 0
@@ -236,6 +238,7 @@ final class AudioEngine: @unchecked Sendable {
             guard let self, let send = self.onMicFrame, !self.micMuted else { return noErr }
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
             guard let data = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            packer.denoise = self.noiseReduction
             packer.process(data, count: Int(frameCount)) { seq, frame in
                 self.sendQueue.async { send(seq, frame) }   // never block the audio thread on the network
             }
@@ -410,6 +413,9 @@ private final class MicPacketizer {
     private var scratch = [Float](repeating: 0, count: 4096)
     private var out: [Float] = []
     private var seq: UInt32 = 0
+    private let reducer = NoiseReducer()
+    private var work = [Float](repeating: 0, count: NoiseReducer.hop)
+    var denoise = true
 
     init(inputRate: Double, frame: Int) {
         step = inputRate / AudioEngine.voiceRate
@@ -460,6 +466,11 @@ private final class MicPacketizer {
             pos += step
             if out.count >= frame {
                 var bytes = [UInt8](repeating: 0, count: frame)
+                if denoise && frame == NoiseReducer.hop {
+                    for k in 0..<frame { work[k] = out[k] }
+                    work.withUnsafeMutableBufferPointer { reducer.process($0.baseAddress!) }
+                    for k in 0..<frame { out[k] = work[k] }
+                }
                 var f = out[0..<frame]
                 level(&f)
                 for (k, v) in f.enumerated() { bytes[k] = MuLaw.encode(v) }
