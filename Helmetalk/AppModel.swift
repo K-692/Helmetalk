@@ -66,6 +66,9 @@ final class AppModel {
     let audio = AudioEngine()
     @ObservationIgnored private var peers: [String: PeerClock] = [:]
     @ObservationIgnored private var lastDrop: [String: Double] = [:]
+    /// Song hand-off (on the phone that started the song): riders who confirmed they have it.
+    @ObservationIgnored private var ready: Set<String> = []
+    @ObservationIgnored private var receiving: (name: String, progress: Progress)?
     @ObservationIgnored private var requested: Set<String> = []
     @ObservationIgnored private var lastResync: Double = 0
     @ObservationIgnored private var ticks = 0
@@ -100,6 +103,9 @@ final class AppModel {
         }
         link.onCrew = { [weak self] ids in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.addToCrew(Array(ids)) } }
+        }
+        link.onReceiving = { [weak self] name, progress in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.receiving = (name, progress); self?.updateHandoffNotice() } }
         }
         link.onResource = { [weak self] name, url in
             let ok = Library.add(url, name: name)
@@ -255,7 +261,8 @@ final class AppModel {
     /// Next song: the front of the shared queue, otherwise the next song in the list.
     func next() {
         if let first = state.queue.first {
-            commit(track: first.id, title: first.title, position: 0, playing: true, queue: Array(state.queue.dropFirst()))
+            commit(track: first.id, title: first.title, position: 0, playing: true,
+                   queue: Array(state.queue.dropFirst()), source: first.owner)
         } else {
             step(+1)
         }
@@ -273,18 +280,25 @@ final class AppModel {
 
     func playNow(_ song: Song) {
         commit(track: song.id, title: song.title, position: 0, playing: true,
-               queue: state.queue.filter { $0.id != song.id })
+               queue: state.queue.filter { $0.id != song.id }, source: song.owner)
     }
 
     func playNext(_ song: Song) {
         guard state.track != nil else { playNow(song); return }
-        updateQueue([song] + state.queue.filter { $0.id != song.id })
+        updateQueue([owned(song)] + state.queue.filter { $0.id != song.id })
     }
 
     func addToQueue(_ song: Song) {
         guard state.track != nil else { playNow(song); return }
         guard !state.queue.contains(where: { $0.id == song.id }) else { return }
-        updateQueue(state.queue + [song])
+        updateQueue(state.queue + [owned(song)])
+    }
+
+    /// Songs queued from this phone remember that this phone has the file.
+    private func owned(_ song: Song) -> Song {
+        var s = song
+        if s.owner == nil, Library.url(for: s.id) != nil { s.owner = link.myID }
+        return s
     }
 
     func removeFromQueue(at offsets: IndexSet) {
@@ -320,14 +334,94 @@ final class AppModel {
         play(songs[i].id)
     }
 
-    private func commit(track: String?, title: String? = nil, position: Double, playing: Bool, queue: [Song]? = nil) {
-        // Start a little in the future so the other phone receives it in time.
+    private func commit(track: String?, title: String? = nil, position: Double, playing: Bool,
+                        queue: [Song]? = nil, source: String? = nil) {
+        let newSong = track != state.track
+        // A new song with others connected: hand it to everyone first, then start it together.
+        let handoff = newSong && playing && online && track != nil
+        // Start a little in the future so the other phones receive it in time.
         let lead = playing ? (online ? 0.4 : 0.05) : 0
         let title = title ?? track.flatMap { t in songs.first { $0.id == t }?.title }
-        let s = PlaybackState(track: track, title: title, position: position, anchor: Clock.now() + lead,
-                              playing: playing, seq: state.seq + 1, origin: link.myID, queue: queue ?? state.queue)
+        let src: String? = {
+            guard newSong else { return state.source }
+            if let t = track, Library.url(for: t) != nil { return link.myID }
+            return source ?? state.queue.first { $0.id == track }?.owner
+        }()
+        let s = PlaybackState(track: track, title: title, position: handoff ? 0 : position, anchor: Clock.now() + lead,
+                              playing: handoff ? false : playing, seq: state.seq + 1, origin: link.myID,
+                              queue: queue ?? state.queue, source: src, preparing: handoff)
+        if handoff {
+            ready = []
+            let seq = s.seq
+            // Don't wait forever for a rider whose download stalls: they join in when done.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.state.preparing, self.state.seq == seq else { return }
+                    print("[HT] hand-off timed out; starting")
+                    self.startHandedOffSong()
+                }
+            }
+        }
         apply(s)
         sendState()
+        if handoff { checkEveryoneReady() }
+    }
+
+    // MARK: Song hand-off
+
+    /// On the phone that started the song: once every connected rider (and this phone) has
+    /// the file, start it on all phones at the same moment.
+    private func checkEveryoneReady() {
+        guard state.preparing, state.origin == link.myID, let t = state.track else { return }
+        let missing = connectedIDs.subtracting(ready)
+        updateHandoffNotice()
+        guard Library.url(for: t) != nil, missing.isEmpty else { return }
+        startHandedOffSong()
+    }
+
+    private func startHandedOffSong() {
+        var s = state
+        s.preparing = false
+        s.playing = true
+        s.position = 0
+        s.anchor = Clock.now() + (online ? 0.4 : 0.05)
+        s.seq += 1
+        s.origin = link.myID
+        apply(s)
+        sendState()
+    }
+
+    /// Tells the starter this phone has the song (or now has it).
+    private func reportHave(_ track: String) {
+        guard state.preparing, state.track == track, Library.url(for: track) != nil else { return }
+        if state.origin == link.myID { checkEveryoneReady() }
+        else { link.send(Wire.encode(.haveTrack(track)), reliable: true) }   // everyone: the starter may be relayed
+    }
+
+    /// "Sending the song…" on the phone that has it, "Getting the song from X… 40 %" on phones
+    /// downloading it, "Waiting for everyone…" on phones that already have it.
+    private func updateHandoffNotice() {
+        guard let t = state.track else { return }
+        let have = Library.url(for: t) != nil
+        if !have {
+            guard online else { notice = "This song isn't on this phone"; return }
+            var text = "Getting the song from \(state.source.map(name(of:)) ?? "your group")…"
+            if let r = receiving, r.name == t, r.progress.fractionCompleted > 0 {
+                text += " \(Int(r.progress.fractionCompleted * 100)) %"
+            }
+            notice = text
+        } else if state.preparing {
+            if state.source == link.myID {
+                let total = connectedIDs.count
+                let done = state.origin == link.myID ? connectedIDs.intersection(ready).count : nil
+                notice = "Sending the song to riders…" + (done.map { " \($0) of \(total) ready" } ?? "")
+            } else {
+                notice = "Waiting for everyone to get the song…"
+            }
+        } else if notice?.hasPrefix("Getting the song") == true || notice?.hasPrefix("Sending") == true
+                    || notice?.hasPrefix("Waiting for everyone") == true {
+            notice = nil
+        }
     }
 
     // MARK: Applying state
@@ -358,6 +452,8 @@ final class AppModel {
         }
         notice = nil
         duration = d
+        updateHandoffNotice()
+        if s.preparing { reportHave(track) }
         if s.playing {
             let start = max(s.anchor, Clock.now() + 0.05)
             audio.playMusic(from: s.position(at: start), at: start)
@@ -369,23 +465,19 @@ final class AppModel {
 
     private func reapplyLocal() { apply(state, force: true) }
 
-    /// A song file that isn't on this phone: ask whoever started it (or everyone).
+    /// A song file that isn't on this phone: ask the rider who has it (or everyone).
     private func fetch(_ track: String) {
-        if online {
-            let from = connectedIDs.contains(state.origin) ? state.origin : nil
-            notice = "Getting song from \(from.map(name(of:)) ?? "your group")…"
-            if requested.insert(track).inserted {
-                link.send(Wire.encode(.needTrack(track)), to: from.map { [$0] }, reliable: true)
-            }
-        } else {
-            notice = "This song isn't on this phone"
-        }
+        updateHandoffNotice()
+        guard online, requested.insert(track).inserted else { return }
+        let from = state.source.flatMap { connectedIDs.contains($0) ? $0 : nil }
+        link.send(Wire.encode(.needTrack(track)), to: from.map { [$0] }, reliable: true)
     }
 
     private func receivedTrack(_ name: String, ok: Bool) {
         requested.remove(name)
+        if receiving?.name == name { receiving = nil }
         refreshSongs()
-        if state.track == name { ok ? apply(state, force: true) : (notice = "Couldn't receive song") }
+        if state.track == name { ok ? apply(state, force: true) : (notice = "Couldn't receive the song") }
     }
 
     /// Sends the current state to riders, or all but one. Times are sent on *this* phone's
@@ -420,7 +512,9 @@ final class AppModel {
             peers[id] = nil
             signals[id] = .poor
             audio.resetVoice(id)
+            checkEveryoneReady()   // don't keep waiting for a rider who left
         }
+        if up { updateHandoffNotice() }
     }
 
     private func ping(_ id: String) {
@@ -459,7 +553,16 @@ final class AppModel {
         case .state(let s):
             receivedState(s, from: id)
         case .needTrack(let name):
-            if let url = Library.url(for: name) { link.sendFile(url, name: name, to: id) }
+            // Sent by the rider who has the song; if they're not linked to the asker, anyone who has it.
+            guard let url = Library.url(for: name) else { break }
+            if state.source == link.myID || state.source == nil || !connectedIDs.contains(state.source ?? "") {
+                link.sendFile(url, name: name, to: id)
+            }
+        case .haveTrack(let name):
+            if state.preparing, state.track == name, state.origin == link.myID {
+                ready.insert(id)
+                checkEveryoneReady()
+            }
         case .ping, .pong:
             break
         }
@@ -527,6 +630,7 @@ final class AppModel {
         let pos = state.position(at: now)
         let shown = (duration > 0 ? min(pos, duration) : pos).rounded()
         if position != shown { position = shown }   // whole seconds: fewer screen updates
+        if receiving != nil || state.preparing { updateHandoffNotice() }   // live download progress
         guard state.playing, state.track != nil else { return }
 
         guard duration > 0 else { return }

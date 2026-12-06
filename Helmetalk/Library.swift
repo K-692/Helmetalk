@@ -5,6 +5,8 @@ struct Song: Codable, Hashable, Identifiable {
     var id: String
     var title: String
     var artist: String?
+    /// Rider whose phone has the file (songs are sent from there to whoever needs them).
+    var owner: String?
 }
 
 /// Songs live as plain files in the app's Documents folder (also visible in the Files app).

@@ -39,7 +39,7 @@
 - **Lobby:** press **Start** and everyone nearby who also pressed Start appears. Pick riders, or **Select all**, then **Connect**.
 - **Stays connected:** riders who drift out of range rejoin the same group automatically when they're close again.
 - **Live rider row:** each rider's emoji with a green / yellow / red link-quality dot.
-- **Shared music, in sync:** play songs stored on any rider's iPhone with **Play now / Play next / Add to queue**. Riders who don't have a song receive the file automatically. Anyone can play, pause, skip, jump ±10 s or drag the progress bar, and every phone follows instantly. The newest action always wins.
+- **Shared music, in sync:** play songs stored on any rider's iPhone with **Play now / Play next / Add to queue**. A new song is first sent to every rider who doesn't have it ("Sending the song…" on the sender, "Getting the song from … 40 %" on the others), then starts on all phones at the same moment. Received songs are saved in Helmetalk's folder (**Files › On My iPhone › Helmetalk**). Anyone can play, pause, skip, jump ±10 s or drag the progress bar, and every phone follows instantly. The newest action always wins.
 - **Screen off, any app on top:** music, voice and the connection keep running with the screen locked or while you navigate.
 - **Separate volumes:** rider voice and music have their own sliders.
 - **Emoji profiles:** pick any emoji as your picture; it shows on every rider's phone.

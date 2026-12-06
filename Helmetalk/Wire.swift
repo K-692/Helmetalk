@@ -17,11 +17,16 @@ struct PlaybackState: Codable, Equatable {
     var seq = 0
     var origin = ""
     var queue: [Song] = []
+    /// Rider whose phone has the song file and sends it to the others.
+    var source: String?
+    /// A new song is being handed to every rider; it starts for everyone once all have it.
+    var preparing = false
 
     init(track: String? = nil, title: String? = nil, position: Double = 0, anchor: Double = 0, playing: Bool = false,
-         seq: Int = 0, origin: String = "", queue: [Song] = []) {
+         seq: Int = 0, origin: String = "", queue: [Song] = [], source: String? = nil, preparing: Bool = false) {
         self.track = track; self.title = title; self.position = position; self.anchor = anchor
         self.playing = playing; self.seq = seq; self.origin = origin; self.queue = queue
+        self.source = source; self.preparing = preparing
     }
 
     init(from decoder: Decoder) throws {
@@ -34,6 +39,8 @@ struct PlaybackState: Codable, Equatable {
         seq = try c.decodeIfPresent(Int.self, forKey: .seq) ?? 0
         origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? ""
         queue = try c.decodeIfPresent([Song].self, forKey: .queue) ?? []
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        preparing = try c.decodeIfPresent(Bool.self, forKey: .preparing) ?? false
     }
 
     func position(at t: Double) -> Double { playing ? position + max(0, t - anchor) : position }
@@ -50,6 +57,8 @@ enum Control: Codable {
     case pong(t0: Double, t1: Double)
     case state(PlaybackState)
     case needTrack(String)
+    /// "I have this song file now" (sent to whoever started the song).
+    case haveTrack(String)
 }
 
 /// Packet framing: 1 tag byte, then either [UInt32 seq][µ-law samples] or JSON.

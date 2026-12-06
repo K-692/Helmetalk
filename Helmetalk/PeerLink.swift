@@ -28,6 +28,7 @@ final class PeerLink: NSObject, @unchecked Sendable {
     var onConnection: ((String, Bool) -> Void)?       // rider id, connected
     var onData: ((String, Data) -> Void)?             // rider id, data
     var onResource: ((String, URL) -> Void)?
+    var onReceiving: ((String, Progress) -> Void)?    // song name, transfer progress
     var onNearby: (([Nearby]) -> Void)?
     var onCrew: ((Set<String>) -> Void)?              // crew grew through someone else's invite
 
@@ -321,5 +322,7 @@ extension PeerLink: MCSessionDelegate {
     }
 
     func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
-    func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {}
+    func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {
+        onReceiving?(resourceName, progress)
+    }
 }
